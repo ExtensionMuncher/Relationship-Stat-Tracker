@@ -4,7 +4,7 @@
  * and appends it to ST's extension settings area
  */
 
-import { isEnabled, toggleEnabled, getSetting, setSetting } from "../settings.js";
+import { isEnabled, toggleEnabled, getSetting, getScanFrequency, setSetting } from "../settings.js";
 import { getOpenScene } from "../data/scenes.js";
 
 // ─── Tab Definitions ──────────────────────────────────────
@@ -230,7 +230,7 @@ export function refreshHomeHeaderStatus() {
 function buildStatusSub(enabled) {
     if (!enabled) return "Disabled";
     const sidecarPaused = getSetting("sidecarPaused", false);
-    const freq = getSetting("scanFrequency", 5);
+    const freq = getScanFrequency();
     let openLabel = "no open scene";
     try {
         const open = getOpenScene();

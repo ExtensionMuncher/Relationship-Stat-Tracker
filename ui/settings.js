@@ -6,18 +6,19 @@ import { captureChatScope } from "../lib/chatScope.js";
  */
 
 import { getSettings, saveSetting, persistSettings, getNameBlacklist, saveNameBlacklist, parseNameBlacklist, addNamesToBlacklist, getPendingLockScan, savePendingLockScan, getPendingMilestoneScan, savePendingMilestoneScan, getPendingConditionScan, savePendingConditionScan } from "../data/storage.js";
-import { setSetting, isEnabled, exportAllData, importAllData } from "../settings.js";
+import { setSetting, isEnabled, getScanFrequency, setScanFrequency, exportAllData, importAllData } from "../settings.js";
 import { ConnectionManagerRequestService } from "../../../../extensions/shared.js";
 import { getContext } from "../../../../extensions.js";
 import { Popup, POPUP_TYPE, POPUP_RESULT } from "../../../../../scripts/popup.js";
 import { scanForLocks } from "../llm/lockScan.js";
 import { scanHistoricalMilestones } from "../llm/milestoneScan.js";
 import { getAllCharacters, findCharacterByName, findCharacterByFuzzyName } from "../data/characters.js";
+import { buildIdentityRegistry } from "../lib/nameIdentity.js";
 import { getRelationshipConditionDefinition } from "../data/conditions.js";
 import { scanHistoricalConditions } from "../llm/conditionBackfill.js";
 import { scanMissedCharacters } from "../llm/sidecar.js";
 import { showNewCharacterDetected } from "./library.js";
-import { getPane } from "./panel.js";
+import { getPane, refreshHomeHeaderStatus } from "./panel.js";
 
 
 function escapeHtml(value) {
@@ -323,7 +324,8 @@ function renderDebugSettings($pane, settings) {
                 if (!name) continue;
 
                 // A previous popup in this pass may already have created an alias-equivalent profile.
-                if (findCharacterByName(name) || findCharacterByFuzzyName(name)) continue;
+                if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status !== "unknown" ||
+                    findCharacterByName(name) || findCharacterByFuzzyName(name)) continue;
 
                 const decision = await showNewCharacterDetected(
                     name,
@@ -1355,9 +1357,7 @@ function renderStatSettings($pane, settings) {
 
 function renderDetectionSettings($pane, settings) {
     const $card = $('<div class="rst-card"></div>');
-    const freqOptions = [3, 5, 7, 10].map((n) =>
-        `<option value="${n}"${n === (settings.scanFrequency || 5) ? " selected" : ""}>${n}</option>`
-    ).join("");
+    const scanFrequency = getScanFrequency();
 
     const msgScanOptions = [3, 5, 7, 10, 15].map((n) =>
         `<option value="${n}"${n === (settings.messagesToScan || 10) ? " selected" : ""}>${n}</option>`
@@ -1365,8 +1365,8 @@ function renderDetectionSettings($pane, settings) {
 
     $card.append(`
         <div class="rst-setting-row">
-            <div><div class="rst-setting-label">Scan frequency</div><div class="rst-setting-sub">How often the sidecar LLM checks for character presence</div></div>
-            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0"><select id="rst-scan-freq" style="width:60px">${freqOptions}</select><span style="font-size:12px;color:var(--rst-text-muted)">msgs</span></div>
+            <div><div class="rst-setting-label">Scan frequency</div><div class="rst-setting-sub">How many live chat messages pass between Sidecar checks. Enter any positive whole number; use 1 to check every message boundary.</div></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-shrink:0"><input id="rst-scan-freq" type="number" min="1" step="1" inputmode="numeric" value="${scanFrequency}" aria-label="Sidecar scan frequency" style="width:72px"><span style="font-size:12px;color:var(--rst-text-muted)">msgs</span></div>
         </div>
         <div class="rst-setting-row">
             <div><div class="rst-setting-label">Messages to scan</div><div class="rst-setting-sub">How many recent messages the sidecar reads. Lower = tighter scenes, fewer concurrent locations. Higher = more context but may include characters from other scenes.</div></div>
@@ -1400,7 +1400,15 @@ function renderDetectionSettings($pane, settings) {
     const $blacklistButton = $card.find("#rst-save-name-blacklist");
     const $blacklistStatus = $card.find("#rst-name-blacklist-status");
 
-    $scanFrequency.on("change", function () { saveSetting("scanFrequency", parseInt($(this).val(), 10)); });
+    const commitScanFrequency = () => {
+        const normalized = setScanFrequency($scanFrequency.val());
+        $scanFrequency.val(normalized);
+        $(document).trigger("rst:refresh-sidecar-cadence");
+        refreshHomeHeaderStatus();
+        return normalized;
+    };
+
+    $scanFrequency.on("change", commitScanFrequency);
     $messagesToScan.on("change", function () { saveSetting("messagesToScan", parseInt($(this).val(), 10)); });
     $newCharacterPopup.on("change", function () { saveSetting("newCharPopup", $(this).prop("checked")); });
 
@@ -1409,7 +1417,7 @@ function renderDetectionSettings($pane, settings) {
 
         const $button = $blacklistButton;
         const $status = $blacklistStatus;
-        const raw = $blacklistInput.val();
+        const raw = String($blacklistInput.val() ?? "");
         const list = parseNameBlacklist(raw);
 
         if (immediate) {
@@ -1421,13 +1429,22 @@ function renderDetectionSettings($pane, settings) {
         let saved = false;
         try {
             saved = await rstScope21.wait(() => (Promise.resolve(saveNameBlacklist(list, immediate))));
-            $blacklistInput.val((getNameBlacklist() || []).join(", "));
         } catch (err) {
             console.warn("[RST] Failed to save name blacklist.", err);
         }
 
+        // Never erase editor text on failure. Also do not overwrite newer typing
+        // that occurred while the request was in flight. Canonicalize the field
+        // only when this exact editor value was successfully persisted and the
+        // user has not changed it since submission.
+        const currentRaw = String($blacklistInput.val() ?? "");
+        const hasNewerEditorText = currentRaw !== raw;
+        if (saved !== false && !hasNewerEditorText) {
+            $blacklistInput.val((getNameBlacklist() || []).join(", "));
+        }
+
         if (!immediate) {
-            $status.text(saved === false ? "Unsaved" : "Queued");
+            $status.text(saved === false || hasNewerEditorText ? "Unsaved" : "Queued");
             return;
         }
 
@@ -1436,7 +1453,11 @@ function renderDetectionSettings($pane, settings) {
 
         if (saved === false) {
             $status.text("Save failed");
-            toastr?.error?.("Name blacklist could not be saved. Check the console for details.", "Relationship Stat Tracker");
+            toastr?.error?.("Name blacklist could not be saved. Your unsaved text was preserved for retry.", "Relationship Stat Tracker");
+        } else if (hasNewerEditorText) {
+            $status.text("Unsaved");
+            const count = (getNameBlacklist() || []).length;
+            toastr?.success?.(`Blacklist saved (${count} entr${count === 1 ? "y" : "ies"}); newer edits remain unsaved.`, "Relationship Stat Tracker");
         } else {
             $status.text("Saved");
             const count = (getNameBlacklist() || []).length;
@@ -1457,7 +1478,7 @@ function renderDetectionSettings($pane, settings) {
     });
 
     $saveDetection.on("click", () => commitSectionNow($saveDetection, "Detection Settings", async () => {
-        saveSetting("scanFrequency", parseInt($scanFrequency.val(), 10) || 5);
+        commitScanFrequency();
         saveSetting("messagesToScan", parseInt($messagesToScan.val(), 10) || 10);
         saveSetting("newCharPopup", $newCharacterPopup.prop("checked"));
 
@@ -1493,26 +1514,26 @@ function renderInjectionSettings($pane, settings) {
 
     $pane.append($card);
 
-    $("#rst-inject-stats").on("change", async function () {
+    $card.find("#rst-inject-stats").on("change", async function () {
     const rstScope22 = captureChatScope();
  saveSetting("injection.injectStats", $(this).prop("checked")); const { updateInjection } = await rstScope22.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-inject-profile").on("change", async function () {
+    $card.find("#rst-inject-profile").on("change", async function () {
     const rstScope23 = captureChatScope();
  saveSetting("injection.injectProfile", $(this).prop("checked")); const { updateInjection } = await rstScope23.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-inject-format").on("change", async function () {
+    $card.find("#rst-inject-format").on("change", async function () {
     const rstScope24 = captureChatScope();
  saveSetting("injection.format", $(this).val()); const { updateInjection } = await rstScope24.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-inject-placement").on("change", async function () {
+    $card.find("#rst-inject-placement").on("change", async function () {
     const rstScope25 = captureChatScope();
  saveSetting("injection.placement", $(this).val()); const { updateInjection } = await rstScope25.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-passive-ref").on("change", async function () {
+    $card.find("#rst-passive-ref").on("change", async function () {
     const rstScope26 = captureChatScope();
  saveSetting("injection.passiveLibraryRef", $(this).prop("checked")); const { updateInjection } = await rstScope26.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-stat-tool").on("change", function () { saveSetting("injection.statToolEnabled", $(this).prop("checked")); });
-    $("#rst-ref-depth").on("change", async function () {
+    $card.find("#rst-stat-tool").on("change", function () { saveSetting("injection.statToolEnabled", $(this).prop("checked")); });
+    $card.find("#rst-ref-depth").on("change", async function () {
     const rstScope27 = captureChatScope();
  saveSetting("injection.libraryRefDepth", parseInt($(this).val(), 10)); const { updateInjection } = await rstScope27.wait(() => (import("../inject/promptInjector.js"))); updateInjection(); });
-    $("#rst-ref-role").on("change", async function () {
+    $card.find("#rst-ref-role").on("change", async function () {
     const rstScope28 = captureChatScope();
  saveSetting("injection.libraryRefRole", $(this).val()); const { updatePassiveLibraryRef } = await rstScope28.wait(() => (import("../inject/promptInjector.js"))); updatePassiveLibraryRef(); });
 

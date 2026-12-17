@@ -23,26 +23,13 @@ const ROLE_SYSTEM = 0;
 const POSITION_IN_CHAT = 1;
 const POSITION_IN_PROMPT = 0;
 
-// Internal generation flag — prevents self-injection during RST's own API calls
-let _internalRequests = 0;
-
-/**
- * Set the internal generation flag to prevent passive library reference from injecting
- * during RST's own LLM API calls (batch scan, stat update, profile gen, etc.).
- * @param {boolean} val
- */
-export function setRSTInternalGen(val) {
-    _internalRequests = Math.max(0, _internalRequests + (val ? 1 : -1));
-}
-
-/**
- * Injection filter callback — returns false (suppress injection) during RST internal API calls.
- * Pattern matches timeline-memory's shouldInjectTimeline() approach.
- * @returns {boolean}
- */
-function libraryRefFilter() {
-    return _internalRequests === 0;
-}
+// Connection Manager helper requests are explicit-message requests and do not
+// consume SillyTavern's ambient extension prompts. Older RST builds suppressed
+// prompt injection page-wide while a helper was in flight, which accidentally
+// stripped stats from an unrelated foreground RP generation. Keep this export
+// as a compatibility no-op for cached callers; request scoping is no longer
+// implemented with global browser state.
+export function setRSTInternalGen(_val) {}
 
 // Placement mapping to ST's injection position/depth
 // Legacy placement keys map to actual ST prompt positions, not chat depths.
@@ -70,7 +57,7 @@ export function updateInjection() {
     const content = settings.injection?.injectStats
         ? buildStatBlock(getPresentCharacters(), settings) : "";
     const position = PLACEMENT_MAP[settings.injection?.placement] ?? 2;
-    setExtensionPrompt(PROMPT_ID, content, position, 0, false, ROLE_SYSTEM, libraryRefFilter);
+    setExtensionPrompt(PROMPT_ID, content, position, 0, false, ROLE_SYSTEM);
     // The optional directory remains useful even when no character is present.
     updatePassiveLibraryRef();
 }
@@ -123,9 +110,10 @@ export function updatePassiveLibraryRef() {
     const roleStr = settings.injection.libraryRefRole || "system";
     const role = roleMap[roleStr] ?? 0;
 
-    // IN_CHAT position at configurable depth, configurable role, no WI scan, with injection filter
-    // Filter prevents the library block from being injected during RST's own API calls
-    setExtensionPrompt(LIBRARY_REF_KEY, block, POSITION_IN_CHAT, depth, false, role, libraryRefFilter);
+    // IN_CHAT position at configurable depth, configurable role, no WI scan.
+    // RST helper calls use explicit Connection Manager messages, so foreground
+    // prompt injection must remain available while those calls are in flight.
+    setExtensionPrompt(LIBRARY_REF_KEY, block, POSITION_IN_CHAT, depth, false, role);
 
     // Clear the obsolete duplicate entry.
     setExtensionPrompt(LIBRARY_PREVIEW_KEY, "", POSITION_IN_PROMPT, 0, false, ROLE_SYSTEM);
@@ -259,17 +247,19 @@ export function buildCharacterBlock(profile, settings) {
         parts.push("");
     }
 
-    // ── Narrative (only when format includes it) ──────────
-    if (format === "stats_and_narrative") {
-        if (profile.dynamicTitle) {
-            parts.push(`- **Dynamic Title:** ${profile.dynamicTitle}`);
-        }
-        if (profile.narrativeSummary) {
-            parts.push(`- **Narrative Summary:** ${profile.narrativeSummary}`);
-        }
+    // ── Narrative title (only when format includes it) ─────
+    if (format === "stats_and_narrative" && profile.dynamicTitle) {
+        parts.push(`- **Dynamic Title:** ${profile.dynamicTitle}`);
     }
 
     // IMPORTANT PROMPT BOUNDARY:
+    // `narrativeSummary` is deliberately NOT emitted here. Older RST versions
+    // generated this field as an ongoing directional relationship assessment, so even
+    // after the deterministic Trajectory badge was removed from prompt-facing
+    // code, persisted summaries could continue injecting trajectory-equivalent
+    // prose under the friendlier "Narrative Summary" label. Keep the summary
+    // available to RST's internal stat/lock reasoning and Character Library, but
+    // never put it into the main RP prompt or lookup-tool payload.
     // Relationship milestones and temporary relationship statuses are RST-internal
     // analysis state. They intentionally remain available to stat updates/backfills/
     // lifecycle scans, but MUST NOT be injected into SillyTavern's roleplay prompt.

@@ -1,4 +1,4 @@
-import { normalizeNameForMatch } from "../lib/nameIdentity.js";
+import { normalizeNameForMatch, buildIdentityRegistry } from "../lib/nameIdentity.js";
 import { captureChatScope } from "../lib/chatScope.js";
 import { isMeaningfulCharacterUpdate, snapshotRelationshipState } from "../data/approval.js";
 import { inferActivePresenceMode } from "./sidecar.js";
@@ -13,38 +13,37 @@ import { getContext } from "../../../../extensions.js";
 import { getPersonaContext } from "./connections.js";
 import { makeRequest } from "./connections.js";
 import { getSettings, isNameBlacklisted, getChatData } from "../data/storage.js";
-import { getCharacterProfile, getAllCharacters, findCharacterByName, findCharacterByFuzzyName, getCharacterNameVariants, cloneStats, STAT_CATEGORIES, STAT_NAMES, createCharacter, deleteCharacter, getSoftLockAvailability, getVisibleStatCategories, isStatCategoryVisible } from "../data/characters.js";
+import { getCharacterProfile, getAllCharacters, findCharacterByName, findCharacterByFuzzyName, getCharacterNameVariants, cloneStats, STAT_CATEGORIES, STAT_NAMES, createCharacterDraft, getSoftLockAvailability, getVisibleStatCategories, isStatCategoryVisible } from "../data/characters.js";
 import { getSceneById, getAllSceneSummaries, updateSceneCharacters, updateSceneTitle, getClosedSceneCount, getClosedSceneCountForChar } from "../data/scenes.js";
 import { dlog } from "../lib/debug.js";
 import { applyRelationshipInertia, assertRelationshipInertiaProcessed } from "../data/inertia.js";
 import { getRelationshipConditionCatalogForPrompt, getRelationshipConditionDefinition, MAX_ACTIVE_RELATIONSHIP_CONDITIONS, MAX_NEW_CONDITIONS_PER_UPDATE } from "../data/conditions.js";
 import { isNarrativeMessage } from "../lib/chatMessages.js";
 
-// ─── Auto-created Character Tracking ──────────────────────
-// Tracks which character IDs were auto-created during a generation cycle
-// so dismiss handlers can reliably clean them up without relying on
-// heuristic checks like `source === "auto_generated"`.
-/** @type {Set<string>} */
-const autoCreatedByChat = new WeakMap();
-function autoCreatedIdsForChat() {
+// ─── Staged Automatic Character Discovery ─────────────────
+// Automatic writer discoveries remain request-local until the user approves a
+// relationship update. This prevents cancelled/stale writers from leaving a
+// durable zero-stat NPC behind with no review card.
+/** @type {WeakMap<object, Map<string, object>>} */
+const stagedProfilesByChat = new WeakMap();
+function stagedProfilesForChat() {
     const data = getChatData();
-    if (!autoCreatedByChat.has(data)) autoCreatedByChat.set(data, new Set());
-    return autoCreatedByChat.get(data);
+    if (!stagedProfilesByChat.has(data)) stagedProfilesByChat.set(data, new Map());
+    return stagedProfilesByChat.get(data);
 }
-
-/**
- * Get the set of auto-created character IDs from the current generation cycle.
- * @returns {string[]}
- */
+function stageDiscoveredProfile(profile) {
+    if (!profile) return null;
+    if (!getCharacterProfile(profile.id)) stagedProfilesForChat().set(profile.id, structuredClone(profile));
+    return profile;
+}
 export function getAutoCreatedIds() {
-    return [...autoCreatedIdsForChat()];
+    return [...stagedProfilesForChat().keys()];
 }
-
-/**
- * Reset the auto-created IDs tracker for a new generation cycle.
- */
 export function resetAutoCreatedIds() {
-    autoCreatedByChat.set(getChatData(), new Set());
+    stagedProfilesByChat.set(getChatData(), new Map());
+}
+function getStagedProfiles() {
+    return Object.fromEntries([...stagedProfilesForChat()].map(([id, profile]) => [id, structuredClone(profile)]));
 }
 
 // ─── Main Generation Function ─────────────────────────────
@@ -83,6 +82,9 @@ async function generateStatUpdateImpl(sceneId, guidance = "") {
     const characters = getSceneCharacters(scene);
     const pastSummaries = getAllSceneSummaries();
     const initialStates = new Map(getAllCharacters().map(c => [c.id, snapshotRelationshipState(c)]));
+    for (const character of characters) {
+        if (!initialStates.has(character.id)) initialStates.set(character.id, snapshotRelationshipState(character));
+    }
 
     dlog("[RST] generateStatUpdate scene messages:", sceneMessages.length, "characters:", characters.length, "pastSummaries:", pastSummaries.length);
 
@@ -155,13 +157,20 @@ async function generateStatUpdateImpl(sceneId, guidance = "") {
         }
 
         characterUpdates = dedupeCharacterUpdates(characterUpdates);
-        for (const update of characterUpdates) update.stateBefore = initialStates.get(update.characterId) || snapshotRelationshipState(getCharacterProfile(update.characterId));
-        characterUpdates = characterUpdates.filter((update) => isMeaningfulCharacterUpdate(update, getCharacterProfile(update.characterId)));
+        for (const update of characterUpdates) {
+            const liveProfile = getCharacterProfile(update.characterId);
+            const stagedProfile = stagedProfilesForChat().get(update.characterId) || null;
+            update.stateBefore = initialStates.get(update.characterId)
+                || snapshotRelationshipState(liveProfile || stagedProfile);
+        }
+        characterUpdates = characterUpdates.filter((update) => isMeaningfulCharacterUpdate(
+            update,
+            getCharacterProfile(update.characterId) || stagedProfilesForChat().get(update.characterId) || null,
+        ));
         const meaningfulIds = new Set(characterUpdates.map((update) => update.characterId));
-        for (const id of [...autoCreatedIdsForChat()]) {
+        for (const id of [...stagedProfilesForChat().keys()]) {
             if (meaningfulIds.has(id)) continue;
-            deleteCharacter(id);
-            autoCreatedIdsForChat().delete(id);
+            stagedProfilesForChat().delete(id);
         }
         // Profile-only discovery is intentionally separate from relationship
         // updates. Keep only genuinely unknown, active scene participants after
@@ -177,7 +186,7 @@ async function generateStatUpdateImpl(sceneId, guidance = "") {
         const reconciledSceneIds = [...new Set([
             ...characters.map((character) => character.id),
             ...characterUpdates.map((update) => update.characterId),
-        ].filter(Boolean))];
+        ].filter((id) => id && getCharacterProfile(id)))];
         updateSceneCharacters(scene.id, reconciledSceneIds);
         return {
             sceneId,
@@ -187,17 +196,13 @@ async function generateStatUpdateImpl(sceneId, guidance = "") {
             characterUpdates,
             newCharactersDetected,
             autoCreatedIds: getAutoCreatedIds(),
+            stagedProfiles: getStagedProfiles(),
         };
     } catch (err) {
-        rstScope1.assertCurrent();
-
-        // Unknown-speaker discovery may create temporary profiles before the
-        // request starts. A failed parse owns none of them, so roll them back
-        // together with the uncommitted scene-roster proposal.
-        for (const id of [...autoCreatedIdsForChat()]) {
-            deleteCharacter(id);
-            autoCreatedIdsForChat().delete(id);
-        }
+        // Staged profiles never entered durable chat metadata, so cancellation
+        // only needs to discard request-local drafts. This remains safe even if
+        // the user navigated away before the provider returned.
+        stagedProfilesForChat().clear();
 
         console.error("[RST] Stat update generation failed:", err);
         toastr?.error?.("Stat update generation failed. Please try again.");
@@ -543,12 +548,18 @@ function findParsedCharacterEntryForProfile(parsedCharacters, profile, consumedK
     if (!parsedCharacters || !profile) return null;
     const keys = Object.keys(parsedCharacters);
     const variants = new Set(getCharacterNameVariants(profile).map(normalizeCharacterName));
+    const all = getAllCharacters();
+    const registry = buildIdentityRegistry(all.some(p => p.id === profile.id) ? all : [...all, profile]);
+    const ownsKey = key => {
+        const identity = registry.lookupKnown(key);
+        return identity.status === "unique" && identity.ids[0] === profile.id;
+    };
 
     // Prefer exact/canonical/alias matches first. Compare normalized strings so
     // an LLM key like "Morgan" still matches an alias saved as "morgan".
     for (const key of keys) {
         if (consumedKeys?.has(key)) continue;
-        if (variants.has(normalizeCharacterName(key))) {
+        if (variants.has(normalizeCharacterName(key)) && ownsKey(key)) {
             return { key, data: parsedCharacters[key] };
         }
     }
@@ -557,7 +568,7 @@ function findParsedCharacterEntryForProfile(parsedCharacters, profile, consumedK
     for (const key of keys) {
         if (consumedKeys?.has(key)) continue;
         const matched = findCharacterByFuzzyName(key);
-        if (matched && matched.id === profile.id) {
+        if (matched && matched.id === profile.id && ownsKey(key)) {
             return { key, data: parsedCharacters[key] };
         }
     }
@@ -877,7 +888,8 @@ function normalizePendingProfileDetections(detections) {
         // Existing canonical/alias identities are not profile proposals. This also
         // removes relationship-relevant newcomers created by the established stat
         // fallback, leaving this section exclusively for profile-only discovery.
-        if (findCharacterByName(name) || findCharacterByFuzzyName(name)) continue;
+        if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status !== "unknown" ||
+            findCharacterByName(name) || findCharacterByFuzzyName(name)) continue;
         seen.add(key);
         result.push({ name, mode: String(raw?.mode || "unknown"), source: "stat_scan" });
     }
@@ -906,6 +918,7 @@ function appendDiscoveredCharacterUpdates(parsed, inputCharacters, updates, mess
     const included = new Set(updates.map(update => update.characterId));
     for (const [name, data] of Object.entries(parsed?.characters || {})) {
         if (!data || typeof data !== "object" || !data.stats || !isDiscoveryNameAllowed(name, messages)) continue;
+        if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status === "ambiguous") continue;
         let profile = findCharacterByName(name) || findCharacterByFuzzyName(name);
         if (profile && included.has(profile.id)) continue;
         if (!profile) {
@@ -929,18 +942,18 @@ function appendDiscoveredCharacterUpdates(parsed, inputCharacters, updates, mess
             }
 
             const existingIds = new Set(getAllCharacters().map((character) => character.id));
-            profile = createCharacter(name, { source: "auto_generated", automatic: true });
+            profile = stageDiscoveredProfile(createCharacterDraft(name, { source: "auto_generated", automatic: true }));
             if (!profile) {
                 dlog(`[RST/Identity] Stat-update discovery blocked ambiguous identity "${name}".`);
                 continue;
             }
-            if (!existingIds.has(profile.id)) autoCreatedIdsForChat().add(profile.id);
+            if (!existingIds.has(profile.id) && !getCharacterProfile(profile.id)) stageDiscoveredProfile(profile);
         }
         let update;
         if (isNewCharacter(profile)) {
             if (!hasGroundedRelationshipEvidence(profile, data, messages)) {
                 dlog(`[RST] Rejected discovered initial stats for ${profile.name}: missing or invalid persona-anchored relationship evidence.`);
-                if (autoCreatedIdsForChat().has(profile.id)) {
+                if (stagedProfilesForChat().has(profile.id)) {
                     // Keep the temporary profile tied to the ordinary pending
                     // lifecycle, but do not surface a speculative relationship
                     // card. Dismiss-all/scene retry can still clean it up.
@@ -954,7 +967,7 @@ function appendDiscoveredCharacterUpdates(parsed, inputCharacters, updates, mess
         else update = parseStatUpdateResponse(JSON.stringify({ characters: { [profile.name]: data } }), [profile], messages.length, messages, false).characterUpdates[0];
         if (!update) continue;
         // The fallback's pending card uses the same approval/dismissal lifecycle.
-        update.source = autoCreatedIdsForChat().has(profile.id) ? "llm_discovered" : update.source;
+        update.source = stagedProfilesForChat().has(profile.id) ? "llm_discovered" : update.source;
         updates.push(update);
         included.add(profile.id);
     }
@@ -1376,6 +1389,7 @@ function getSceneCharacters(scene) {
             const speaker = msg.name || "";
             if (!speaker || msg.is_user || isExcluded(speaker)) continue;
             // Use alias-aware fuzzy matching so "Morgan" matches "Alex Morgan"
+            if (buildIdentityRegistry(allKnownChars).lookupKnown(speaker).status === "ambiguous") continue;
             const match = findCharacterByFuzzyName(speaker) || allKnownChars.find((c) => c.name.toLowerCase().trim() === speaker.toLowerCase().trim());
             if (match) {
                 foundIds.add(match.id);
@@ -1390,7 +1404,7 @@ function getSceneCharacters(scene) {
     // Include known profiles only when local evidence establishes active
     // physical, live-remote, surveillance, message, or parallel involvement.
     // A raw substring match used to promote references such as "Morgan's curry"
-    // and "Asano signed me up" into the scene roster before the stat request.
+    // and "Jordan signed me up" into the scene roster before the stat request.
     for (const profile of allKnownChars) {
         if (isExcluded(profile.name)) continue;
         const active = sceneMessages.some((message) => getCharacterNameVariants(profile)
@@ -1405,14 +1419,15 @@ function getSceneCharacters(scene) {
     }
 
     for (const name of unknownSpeakers) {
+        if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status === "ambiguous") continue;
         if (!isDiscoveryNameAllowed(name, sceneMessages)) continue;
         const existingIds = new Set(getAllCharacters().map((character) => character.id));
-        const profile = createCharacter(name, { source: "auto_generated", automatic: true });
+        const profile = stageDiscoveredProfile(createCharacterDraft(name, { source: "auto_generated", automatic: true }));
         if (!profile) {
             dlog(`[RST/Identity] Scene-speaker discovery blocked ambiguous identity "${name}".`);
             continue;
         }
-        if (!existingIds.has(profile.id)) autoCreatedIdsForChat().add(profile.id);
+        if (!existingIds.has(profile.id) && !getCharacterProfile(profile.id)) stageDiscoveredProfile(profile);
         if (!chars.some(char => char.id === profile.id)) chars.push(profile);
     }
     // Step 4: Filter out any blacklisted/excluded characters from the final list

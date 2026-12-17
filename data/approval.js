@@ -1,4 +1,4 @@
-import { getCharacterProfile as readProfile, getSoftLockAvailability, ensurePressure, HARD_LOCK_PRESSURE_MAX, MAX_UPDATE_LOG, STAT_CATEGORIES, STAT_NAMES } from "./characters.js";
+import { getCharacterProfile as readProfile, createCharacter, getSoftLockAvailability, ensurePressure, HARD_LOCK_PRESSURE_MAX, MAX_UPDATE_LOG, STAT_CATEGORIES, STAT_NAMES } from "./characters.js";
 import { saveCharacter, getPendingUpdates } from "./storage.js";
 import { getSceneById, getClosedSceneCountForChar } from "./scenes.js";
 import { getRelationshipConditionDefinition, MAX_ACTIVE_RELATIONSHIP_CONDITIONS } from "./conditions.js";
@@ -40,11 +40,49 @@ export function isMeaningfulCharacterUpdate(update, profile = null) {
     return false;
 }
 
-export function commitCharacterUpdate(charUpdate, sceneId) {
-    const pending = getPendingUpdates();
-    if (pending?.sceneId !== sceneId || !pending?.characterUpdates?.includes(charUpdate)) throw new Error("This update is no longer pending. Reopen Home.");
-    const current = readProfile(charUpdate.characterId);
-    if (!current) throw new Error("Character no longer exists.");
+function pendingUpdateMatches(candidate, requested) {
+    if (!candidate || !requested || candidate.characterId !== requested.characterId) return false;
+    if (candidate === requested) return true;
+    const candidateBefore = candidate.stateBefore || candidate.statsBefore || null;
+    const requestedBefore = requested.stateBefore || requested.statsBefore || null;
+    return JSON.stringify(candidateBefore) === JSON.stringify(requestedBefore)
+        && JSON.stringify(candidate.statsAfter || null) === JSON.stringify(requested.statsAfter || null)
+        && String(candidate.dynamicTitleAfter || "") === String(requested.dynamicTitleAfter || "");
+}
+
+export function commitCharacterUpdate(charUpdate, sceneId, rstData = null) {
+    const pending = rstData ? rstData.pendingUpdates : getPendingUpdates();
+    const pendingUpdate = Array.isArray(pending?.characterUpdates)
+        ? pending.characterUpdates.find((candidate) => pendingUpdateMatches(candidate, charUpdate))
+        : null;
+    if (pending?.sceneId !== sceneId || !pendingUpdate) throw new Error("This update is no longer pending. Reopen Home.");
+    charUpdate = pendingUpdate;
+
+    let current = rstData?.characters?.[charUpdate.characterId] || (!rstData ? readProfile(charUpdate.characterId) : null);
+    if (!current) {
+        const staged = pending?.stagedProfiles?.[charUpdate.characterId];
+        if (!staged?.name) throw new Error("Character no longer exists.");
+        let materialized;
+        if (rstData) {
+            materialized = structuredClone(staged);
+            if (!materialized.id) materialized.id = charUpdate.characterId;
+            if (materialized.id !== charUpdate.characterId) {
+                throw new Error("The staged character identity changed before approval. Regenerate this update.");
+            }
+            if (!rstData.characters || typeof rstData.characters !== "object" || Array.isArray(rstData.characters)) rstData.characters = {};
+            rstData.characters[charUpdate.characterId] = materialized;
+        } else {
+            materialized = createCharacter(staged.name, {
+                ...structuredClone(staged),
+                source: staged.source || "auto_generated",
+                automatic: true,
+            });
+            if (!materialized || materialized.id !== charUpdate.characterId) {
+                throw new Error("The staged character identity changed before approval. Regenerate this update.");
+            }
+        }
+        current = materialized;
+    }
     if (!isMeaningfulCharacterUpdate(charUpdate, current)) throw new Error("No relationship changes to approve.");
     const stateBefore = snapshotRelationshipState(current);
     if (charUpdate.stateBefore && JSON.stringify(stateBefore) !== JSON.stringify(charUpdate.stateBefore)) throw new Error("Character state changed after generation. Regenerate this update before approving.");
@@ -121,7 +159,9 @@ export function commitCharacterUpdate(charUpdate, sceneId) {
                 const personaFilled = !!(prof.description && prof.description.trim());
 
 
-                const sceneCount = getClosedSceneCountForChar(charUpdate.characterId);
+                const sceneCount = rstData
+                    ? (Array.isArray(rstData.scenes) ? rstData.scenes.filter((scene) => scene?.status === "closed" && Array.isArray(scene.charactersPresent) && scene.charactersPresent.includes(charUpdate.characterId)).length : 0)
+                    : getClosedSceneCountForChar(charUpdate.characterId);
 
                 // 1) Resolve met conditions FIRST (auto-unlock). Stamp setAtScene so
                 //    the cooldown clock starts ticking from when the lock resolved.
@@ -235,7 +275,9 @@ export function commitCharacterUpdate(charUpdate, sceneId) {
         });
 
         // Get actual message range from the scene
-        const scene = sceneId ? getSceneById(sceneId) : null;
+        const scene = sceneId
+            ? (rstData ? (Array.isArray(rstData.scenes) ? rstData.scenes.find((item) => item?.id === sceneId) : null) : getSceneById(sceneId))
+            : null;
         const messageRange = scene
             ? { start: scene.messageStart, end: scene.messageEnd }
             : null; // No scene available — skip message range in log entry
@@ -314,6 +356,11 @@ export function commitCharacterUpdate(charUpdate, sceneId) {
         });
 
 
-    saveCharacter(charUpdate.characterId, draft);
+    if (rstData) {
+        if (!rstData.characters || typeof rstData.characters !== "object" || Array.isArray(rstData.characters)) rstData.characters = {};
+        rstData.characters[charUpdate.characterId] = draft;
+    } else {
+        saveCharacter(charUpdate.characterId, draft);
+    }
     return draft;
 }

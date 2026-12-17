@@ -15,7 +15,7 @@ import {
 import { eventSource, event_types } from "../../../../scripts/events.js";
 import { extension_settings } from "../../../../scripts/extensions.js";
 
-import { initSettings, isEnabled, getSetting } from "./settings.js";
+import { initSettings, isEnabled, getSetting, getScanFrequency } from "./settings.js";
 import {
     getSettings,
     getPresentCharacters,
@@ -35,8 +35,11 @@ import {
     clearSidecarPauseCadence,
     getPendingUpdates,
     savePendingUpdates,
+    recoverPendingRstPersistence,
+    migrateRecoveryRecordForRename,
 } from "./data/storage.js";
-import { createCharacter, findCharacterByName, findCharacterByFuzzyName } from "./data/characters.js";
+import { getAllCharacters, getCharacterProfile, findCharacterByName, findCharacterByFuzzyName } from "./data/characters.js";
+import { buildIdentityRegistry, identityFingerprint } from "./lib/nameIdentity.js";
 import { createScene, closeScene, getOpenScene, initSceneCounter, getAllScenes, isMessageInScene, updateSceneSummary, updateSceneTitle } from "./data/scenes.js";
 import { detectCharacters } from "./llm/sidecar.js";
 import { generateStatUpdate, isStatUpdateRunning } from "./llm/statUpdate.js";
@@ -87,6 +90,11 @@ jQuery(async () => {
     try {
         // 1. Initialize settings. If this fails, the extension cannot safely run.
         await initSettings();
+
+        // Recover any authoritative RST state whose conflict-correction write
+        // previously failed. The recovery applies synchronously before its first
+        // await, so the initial UI renders the recovered pending proposal/state.
+        void recoverPendingRstPersistence().catch((err) => console.error("[RST] Durability recovery failed:", err));
 
         // 2. Create the UI panel EARLY. This prevents a later data/schema error
         // from making the extension look completely invisible in ST.
@@ -275,6 +283,7 @@ function resetRuntimeMessageState(reason = "chat changed") {
         // that request at the same lifecycle boundary that resets cadence bookkeeping;
         // a stale pre-edit result must never commit into the edited chat.
         _sidecarGeneration++;
+        invalidateChatScopes();
         setSidecarRetryDue(false);
         setSidecarReconciliationVersion(0);
     }
@@ -345,6 +354,19 @@ function registerEventHandlers() {
     eventSource.on(event_types.CHAT_CHANGED, () => {
         onChatChanged();
     });
+
+    // Recovery ownership is filename-scoped so imported JSONL copies cannot
+    // inherit the source chat's journal even when they preserve its integrity
+    // slug. A verified host rename is the one operation allowed to move that
+    // ownership to another filename.
+    if (event_types.CHAT_RENAMED) {
+        eventSource.on(event_types.CHAT_RENAMED, async (eventData) => {
+            const moved = await migrateRecoveryRecordForRename(eventData || {});
+            if (moved) {
+                await recoverPendingRstPersistence().catch((err) => console.error("[RST] Post-rename durability recovery failed:", err));
+            }
+        });
+    }
 
     // Pause is a hard transaction boundary. Invalidate in-flight work, but
     // freeze cadence exactly where it is instead of restarting the countdown.
@@ -444,7 +466,7 @@ async function onMessageReceived(mesId, fromAssistant = false) {
     // live message count at the last sidecar scan/baseline, not as a permanent
     // high-water counter. That means deleted OOC messages cannot strand it in
     // the future.
-    const frequency = settings.scanFrequency || 5;
+    const frequency = getScanFrequency();
     const sync = syncMessageCounterToLiveCount(liveCount);
     const lastScanCount = sync.counter;
     const messagesSinceScan = Math.max(0, liveCount - lastScanCount);
@@ -469,7 +491,10 @@ async function onMessageReceived(mesId, fromAssistant = false) {
         setSidecarCadenceRunning(true);
         const requestGeneration = _sidecarGeneration;
         const requestChatMetadata = chat_metadata;
-        const requestIsCurrent = () => requestGeneration === _sidecarGeneration && requestChatMetadata === chat_metadata;
+        const sidecarScope = captureChatScope();
+        const requestIsCurrent = () => requestGeneration === _sidecarGeneration
+            && requestChatMetadata === chat_metadata
+            && sidecarScope.isCurrent();
         const profileName = settings.connections?.sidecarLLM || "(none)";
         dlog("[RST] Sidecar detection start (liveCount=" + liveCount + ", frequency=" + frequency + ", profile=" + profileName + ")");
 
@@ -496,7 +521,7 @@ async function onMessageReceived(mesId, fromAssistant = false) {
                 return;
             }
 
-            dlog("[RST] Sidecar detection result — detected:", result.detected.length, "unknown:", result.unknown.length, "currentUnknown:", (result.currentUnknown || []).length, "valid:", result.valid);
+            dlog("[RST] Sidecar detection result — detected:", result.detected.length, "unknown:", result.unknown.length, "currentUnknown:", (result.currentUnknown || []).length, "valid:", result.valid, "degraded:", result.degraded === true);
 
             // Malformed, truncated, or otherwise invalid sidecar output fails closed.
             // Preserve the current list rather than clearing it or accepting parser noise.
@@ -512,7 +537,6 @@ async function onMessageReceived(mesId, fromAssistant = false) {
             // so case/dash/spacing variants don't leak through.
             const personaName = name1 || "";
             const isExcludedDetectedName = (name) => isNameBlacklisted(name, ["{{user}}", "user", personaName]);
-            const filteredDetected = result.detected.filter((name) => !isExcludedDetectedName(name));
             const filteredUnknown = result.unknown.filter((name) => !isExcludedDetectedName(name));
             const currentUnknownSource = Array.isArray(result.currentUnknown) ? result.currentUnknown : result.unknown;
             const currentUnknownKeys = new Set(
@@ -520,57 +544,70 @@ async function onMessageReceived(mesId, fromAssistant = false) {
             );
             const isCurrentUnknown = (name) => getNameMatchKeys(name).some((key) => currentUnknownKeys.has(key));
 
-            // Build detected character IDs:
-            // - filteredDetected: already canonical names from categorizeNames() — map directly
-            //   via exact name match (no need to re-fuzzy-match, that was already done in
-            //   categorizeNames() which does exact variant + fuzzy matching).
-            // - filteredUnknown: raw LLM names that didn't match any known character —
-            //   give them ONE pass of fuzzy matching as a second chance.
+            // Commit the exact validated IDs, never resolve their display names
+            // again. An ambiguous alias cannot turn preservation into removal.
+            const baselineProfiles = getAllCharacters();
+            const baselineRegistry = buildIdentityRegistry(baselineProfiles);
+            if (!Array.isArray(result.detectedIds) || !result.modesById ||
+                result.identityFingerprint !== baselineRegistry.fingerprint ||
+                result.detectedIds.some(id => !getCharacterProfile(id))) {
+                setSidecarRetryDue(true);
+                return;
+            }
+            let expectedIdentityFingerprint = baselineRegistry.fingerprint;
+            const identityIsCurrent = () => identityFingerprint(getAllCharacters()) === expectedIdentityFingerprint;
             const detectedIds = new Set();
-            const detectedModes = {};
+            const detectedModes = Object.create(null);
             const normalizePresenceMode = (value) => {
                 const mode = String(value || "").toLowerCase();
                 return ["physical", "call", "surveillance", "message", "remote", "parallel"].includes(mode) ? mode : "unknown";
             };
-            for (const name of filteredDetected) {
-                const existing = findCharacterByName(name);
-                if (existing) {
-                    detectedIds.add(existing.id);
-                    detectedModes[existing.id] = normalizePresenceMode(resultModes[name]);
-                }
-            }
-            for (const unknownName of filteredUnknown) {
-                if (!requestIsCurrent()) return;
-                if (!isCurrentUnknown(unknownName)) continue;
-                const existing = findCharacterByFuzzyName(unknownName) || findCharacterByName(unknownName);
-                if (existing && !detectedIds.has(existing.id)) {
-                    detectedIds.add(existing.id);
-                    detectedModes[existing.id] = normalizePresenceMode(resultModes[unknownName]);
+            for (const id of result.detectedIds) {
+                const existing = getCharacterProfile(id);
+                if (!isExcludedDetectedName(existing.name)) {
+                    detectedIds.add(id);
+                    detectedModes[id] = normalizePresenceMode(result.modesById[id]);
                 }
             }
 
             // Handle truly unknown characters — with rejection tracking to prevent repeat popups.
             let newDetected = [...detectedIds];
             for (const unknownName of filteredUnknown) {
-                // Skip names that already matched via fuzzy matching above
-                const alreadyMatched = findCharacterByFuzzyName(unknownName) || findCharacterByName(unknownName);
-                if (alreadyMatched) continue;
+                // A collision is not a newcomer, even if ordinary lookup
+                // returns null. Recheck the whole live library at this boundary.
+                if (!identityIsCurrent()) { setSidecarRetryDue(true); return; }
+                if (buildIdentityRegistry(getAllCharacters()).lookupKnown(unknownName).status !== "unknown" ||
+                    findCharacterByName(unknownName) || findCharacterByFuzzyName(unknownName)) continue;
 
                 // Missing legacy values mean enabled, matching the Settings UI and
                 // the default setting. Only an explicit false disables prompts.
                 if (settings.newCharPopup !== false) {
                     dlog("[RST] Newcomer proposal reached popup stage:", unknownName, "current=", isCurrentUnknown(unknownName));
-                    const created = await showNewCharacterDetected(unknownName, requestIsCurrent);
+                    const beforePopup = getAllCharacters();
+                    const beforeIds = new Set(beforePopup.map(p => p.id));
+                    const beforeRegistry = buildIdentityRegistry(beforePopup);
+                    const beforeOwnership = beforeRegistry.ownershipSnapshot(beforeIds);
+                    const created = await showNewCharacterDetected(unknownName,
+                        () => requestIsCurrent() && identityIsCurrent(), { returnProfileId: true });
                     if (!requestIsCurrent()) {
                         dlog("[RST] Sidecar ownership changed during character confirmation — aborting commit");
                         return;
                     }
-                    if (created === true) {
+                    if (typeof created === "string") {
+                        const liveProfiles = getAllCharacters();
+                        const liveRegistry = buildIdentityRegistry(liveProfiles);
+                        if (beforeIds.has(created) ||
+                            identityFingerprint(liveProfiles.filter(p => p.id !== created)) !== expectedIdentityFingerprint ||
+                            liveRegistry.ownershipSnapshot(beforeIds) !== beforeOwnership ||
+                            !liveRegistry.isUniqueFor(unknownName, created)) {
+                            setSidecarRetryDue(true); return;
+                        }
+                        expectedIdentityFingerprint = liveRegistry.fingerprint;
                         // Discovery and live presence are separate. A newcomer
                         // depicted earlier in a multi-camera response still gets
                         // a profile prompt, but only a newcomer grounded in the
                         // current/final camera joins the live presence roster.
-                        const newChar = findCharacterByFuzzyName(unknownName) || findCharacterByName(unknownName);
+                        const newChar = getCharacterProfile(created);
                         if (newChar && isCurrentUnknown(unknownName) && !detectedIds.has(newChar.id)) {
                             newDetected.push(newChar.id);
                             detectedIds.add(newChar.id);
@@ -608,6 +645,7 @@ async function onMessageReceived(mesId, fromAssistant = false) {
                 Object.entries(nextModes).some(([id, mode]) => currentModes[id] !== mode);
 
             if (!requestIsCurrent()) return;
+            if (!identityIsCurrent()) { setSidecarRetryDue(true); return; }
 
             if (changed) {
                 dlog("[RST] Present characters changed — old:", currentPresent.length, "new:", uniqueDetected.length, ". Updating.");
@@ -652,6 +690,9 @@ async function onMessageReceived(mesId, fromAssistant = false) {
  */
 function onChatChanged() {
     invalidateChatScopes();
+    // Apply a pending durability recovery before reading/rendering this chat's
+    // pending review state. The follow-up save remains in the normal RST/host FIFO.
+    void recoverPendingRstPersistence().catch((err) => console.error("[RST] Durability recovery failed:", err));
     _sidecarGeneration++;
     resetRuntimeMessageState("CHAT_CHANGED");
     setSidecarCadenceRunning(false);

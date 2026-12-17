@@ -12,7 +12,6 @@
 
 import { getContext } from "../../../../extensions.js";
 import { ConnectionManagerRequestService } from "../../../../extensions/shared.js";
-import { setRSTInternalGen } from "../inject/promptInjector.js";
 import { getSetting } from "../settings.js";
 import { dlog } from "../lib/debug.js";
 
@@ -272,9 +271,6 @@ export async function makeRequest(profileId, systemPrompt, userPrompt, maxTokens
         return null;
     }
 
-    // Mark internal generation to suppress passive library reference self-injection
-    setRSTInternalGen(true);
-
     // Per-profile no-think resolution, keyed by profile ID. Backward-compat: the
     // old blanket booleans (noThink / noThinkHard), if true, apply to all
     // profiles until a per-profile map is set.
@@ -347,9 +343,6 @@ export async function makeRequest(profileId, systemPrompt, userPrompt, maxTokens
         console.error(`[RST] LLM request failed for profile "${profileId}" after retries:`, err);
         toastr?.error?.(`LLM request failed after retries. Check your connection settings for "${profileId}".`);
         return null;
-    } finally {
-        // Restore normal injection state regardless of success/failure
-        setRSTInternalGen(false);
     }
 }
 

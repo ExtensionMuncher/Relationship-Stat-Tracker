@@ -1,3 +1,4 @@
+import { buildIdentityRegistry } from "../lib/nameIdentity.js";
 import { captureChatScope } from "../lib/chatScope.js";
 /**
  * batchScan.js — Full chat history batch scan
@@ -174,8 +175,10 @@ function normalizeNameForComparison(name) {
  * names therefore cannot enter Batch Scan's profile-creation roster.
  */
 function isBatchSceneCharacterGrounded(name, sceneMessages, personaName = "") {
+    const registry = buildIdentityRegistry(getAllCharacters());
+    if (registry.lookupKnown(name).status === "ambiguous") return false;
     const profile = findCharacterByFuzzyName(name) || findCharacterByName(name);
-    const variants = profile ? getCharacterNameVariants(profile) : [name];
+    const variants = profile ? getCharacterNameVariants(profile).filter(v => registry.isUniqueFor(v, profile.id)) : [name];
     const normalizedVariants = new Set(variants.map(normalizeNameForComparison).filter(Boolean));
 
     for (const message of sceneMessages) {
@@ -367,6 +370,7 @@ export async function runBatchScan() {
     dlog("[RST-DEBUG] Phase 2: Character names to create profiles for:", [...allCharNames]);
 
     for (const name of allCharNames) {
+        if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status === "ambiguous") continue;
         const existing = findCharacterByFuzzyName(name) || findCharacterByName(name);
         if (!existing) {
             const existingIds = new Set(getAllCharacters().map((profile) => profile.id));

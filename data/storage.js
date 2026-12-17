@@ -6,11 +6,328 @@
 import { chat_metadata, saveSettings, saveSettingsDebounced, saveChatDebounced } from "../../../../../script.js";
 import { extension_settings } from "../../../../../scripts/extensions.js";
 import { getContext } from "../../../../extensions.js";
+import { getSanitizedFilename } from "../../../../../scripts/utils.js";
 import { normalizeNameForMatch, getNameMatchKeys } from "../lib/nameIdentity.js";
 
 export { normalizeNameForMatch, getNameMatchKeys } from "../lib/nameIdentity.js";
 
 const NAMESPACE = "rst";
+
+const RECOVERY_STORAGE_PREFIX = "rst:durability-recovery:";
+const RECOVERY_VERSION = 3;
+
+function getRecoveryStorage() {
+    for (const candidate of [globalThis.localStorage, globalThis.sessionStorage]) {
+        try {
+            if (candidate && typeof candidate.getItem === "function" && typeof candidate.setItem === "function") return candidate;
+        } catch (_) { /* storage can be blocked by browser policy */ }
+    }
+    return null;
+}
+
+function fingerprintRst(value) {
+    let text;
+    try { text = JSON.stringify(value ?? null); }
+    catch (_) { return "unserializable"; }
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) {
+        hash ^= text.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+    return `${text.length}:${(hash >>> 0).toString(16)}`;
+}
+
+function chatOwnershipKey(context) {
+    if (!context) return null;
+    return JSON.stringify([context.chatId, context.characterId, context.groupId]);
+}
+
+function recoveryOwnerKey(context) {
+    if (!context) return "unknown";
+    if (context.groupId !== null && context.groupId !== undefined && context.groupId !== "") {
+        return `group:${String(context.groupId)}`;
+    }
+    const character = Array.isArray(context.characters) ? context.characters[context.characterId] : null;
+    const stableCharacter = character?.avatar || character?.name || context.characterId;
+    return `character:${String(stableCharacter ?? "unknown")}`;
+}
+
+function recoveryIntegrity(metadata = null, context = null) {
+    const source = metadata || context?.chatMetadata || chat_metadata;
+    return String(source?.integrity || "").trim();
+}
+
+/**
+ * v3 recovery ownership deliberately includes BOTH the host filename and the
+ * integrity slug. A normal JSONL import can preserve chat_metadata.integrity,
+ * so integrity alone cannot distinguish the imported copy from its source.
+ *
+ * Host rename is the only operation allowed to move this identity to another
+ * filename, via migrateRecoveryRecordForRename(). This preserves recovery
+ * through a verified rename without making imports/copies eligible.
+ */
+function recoveryIdentityKey(context, metadata = null) {
+    if (!context) return null;
+    return JSON.stringify([
+        "chat",
+        recoveryOwnerKey(context),
+        String(context.chatId ?? ""),
+        recoveryIntegrity(metadata, context),
+    ]);
+}
+
+// v0.1.44 keyed recovery only by [integrity, owner]. Keep this helper solely
+// for safe migration when the CURRENT filename still matches the filename
+// recorded by the old journal. An imported copy with the same integrity slug
+// therefore cannot steal the source chat's v2 recovery.
+function v2RecoveryIdentityKey(context, metadata = null) {
+    if (!context) return null;
+    const integrity = recoveryIntegrity(metadata, context);
+    if (!integrity) return null;
+    return JSON.stringify(["integrity", integrity, recoveryOwnerKey(context)]);
+}
+
+function recoveryStorageKey(identityKey) {
+    return identityKey ? `${RECOVERY_STORAGE_PREFIX}${identityKey}` : null;
+}
+
+function legacyRecoveryStorageKey(chatKey) {
+    return chatKey ? `${RECOVERY_STORAGE_PREFIX}${chatKey}` : null;
+}
+
+function makeV3RecoveryRecord(context, metadata, sourceRecord) {
+    const identityKey = recoveryIdentityKey(context, metadata);
+    return {
+        version: RECOVERY_VERSION,
+        identityKey,
+        chatKey: chatOwnershipKey(context),
+        chatFile: String(context?.chatId ?? ""),
+        ownerKey: recoveryOwnerKey(context),
+        integrity: recoveryIntegrity(metadata, context),
+        createdAt: sourceRecord?.createdAt || Date.now(),
+        staleFingerprint: sourceRecord?.staleFingerprint,
+        authoritativeFingerprint: sourceRecord?.authoritativeFingerprint,
+        authoritative: structuredClone(sourceRecord?.authoritative || {}),
+    };
+}
+
+function readRecoveryRecord(context, metadata = null) {
+    const storage = getRecoveryStorage();
+    const identityKey = recoveryIdentityKey(context, metadata);
+    const key = recoveryStorageKey(identityKey);
+    if (!storage || !key) return null;
+    try {
+        const parsed = JSON.parse(storage.getItem(key) || "null");
+        if (parsed?.version === RECOVERY_VERSION && parsed?.identityKey === identityKey) return parsed;
+
+        // v0.1.44 v2 migration is intentionally filename-gated. The v2 key is
+        // shared by imports that preserve integrity, but the record also stores
+        // the original filename-scoped chat key. Only that original filename may
+        // claim/migrate the record. A copied/imported filename gets no recovery.
+        const currentChatKey = chatOwnershipKey(context);
+        const oldV2Identity = v2RecoveryIdentityKey(context, metadata);
+        const oldV2Key = recoveryStorageKey(oldV2Identity);
+        const oldV2 = oldV2Key ? JSON.parse(storage.getItem(oldV2Key) || "null") : null;
+        if (
+            oldV2?.version === 2
+            && oldV2?.identityKey === oldV2Identity
+            && oldV2?.legacyChatKey === currentChatKey
+        ) {
+            const migrated = makeV3RecoveryRecord(context, metadata, oldV2);
+            storage.setItem(key, JSON.stringify(migrated));
+            storage.removeItem(oldV2Key);
+            return migrated;
+        }
+
+        // v0.1.43 v1 migration remains filename-scoped for the same reason.
+        const legacyKey = legacyRecoveryStorageKey(currentChatKey);
+        const legacy = legacyKey ? JSON.parse(storage.getItem(legacyKey) || "null") : null;
+        if (legacy?.version === 1 && legacy?.chatKey === currentChatKey) {
+            const migrated = makeV3RecoveryRecord(context, metadata, legacy);
+            storage.setItem(key, JSON.stringify(migrated));
+            storage.removeItem(legacyKey);
+            return migrated;
+        }
+        return null;
+    } catch (err) {
+        console.warn("[RST] Could not read durability recovery record.", err);
+        return null;
+    }
+}
+
+function writeRecoveryRecord(context, metadata, staleSnapshot, authoritativeSnapshot) {
+    const storage = getRecoveryStorage();
+    const identityKey = recoveryIdentityKey(context, metadata);
+    const key = recoveryStorageKey(identityKey);
+    if (!storage || !key) return false;
+    const record = makeV3RecoveryRecord(context, metadata, {
+        createdAt: Date.now(),
+        staleFingerprint: fingerprintRst(staleSnapshot),
+        authoritativeFingerprint: fingerprintRst(authoritativeSnapshot),
+        authoritative: structuredClone(authoritativeSnapshot),
+    });
+    try {
+        storage.setItem(key, JSON.stringify(record));
+        return true;
+    } catch (err) {
+        console.error("[RST] Could not retain durability recovery state outside the chat file.", err);
+        return false;
+    }
+}
+
+function clearRecoveryRecord(context, metadata = null) {
+    const storage = getRecoveryStorage();
+    if (!storage || !context) return;
+    const keys = [
+        recoveryStorageKey(recoveryIdentityKey(context, metadata)),
+        legacyRecoveryStorageKey(chatOwnershipKey(context)),
+    ].filter(Boolean);
+    try {
+        for (const key of new Set(keys)) storage.removeItem(key);
+    } catch (_) { /* best effort */ }
+}
+
+function parseStoredRecord(raw) {
+    try { return JSON.parse(raw || "null"); }
+    catch (_) { return null; }
+}
+
+function ownerKeyFromRenameEvent(eventData = {}) {
+    if (eventData.groupId !== null && eventData.groupId !== undefined && eventData.groupId !== "") {
+        return `group:${String(eventData.groupId)}`;
+    }
+    if (eventData.avatarId !== null && eventData.avatarId !== undefined && eventData.avatarId !== "") {
+        return `character:${String(eventData.avatarId)}`;
+    }
+    return null;
+}
+
+function recordOwnerKey(record) {
+    if (typeof record?.ownerKey === "string" && record.ownerKey) return record.ownerKey;
+    try {
+        const identity = JSON.parse(record?.identityKey || "null");
+        if (Array.isArray(identity) && identity[0] === "integrity") return String(identity[2] || "");
+        if (Array.isArray(identity) && identity[0] === "chat") return String(identity[1] || "");
+    } catch (_) { /* malformed old record */ }
+    return null;
+}
+
+function recordChatFile(record) {
+    if (typeof record?.chatFile === "string") return record.chatFile;
+    try {
+        const chatKey = JSON.parse(record?.chatKey || record?.legacyChatKey || "null");
+        if (Array.isArray(chatKey)) return String(chatKey[0] ?? "");
+    } catch (_) { /* malformed old record */ }
+    return null;
+}
+
+function recordIntegrity(record) {
+    if (typeof record?.integrity === "string") return record.integrity;
+    try {
+        const identity = JSON.parse(record?.identityKey || "null");
+        if (Array.isArray(identity) && identity[0] === "integrity") return String(identity[1] || "");
+        if (Array.isArray(identity) && identity[0] === "chat") return String(identity[3] || "");
+    } catch (_) { /* malformed old record */ }
+    return "";
+}
+
+/**
+ * Move a recovery journal ONLY in response to SillyTavern's verified
+ * CHAT_RENAMED event. Imports/copies do not emit this event and therefore never
+ * acquire the source chat's recovery ownership, even when they preserve the
+ * source integrity slug and RST payload byte-for-byte.
+ *
+ * @param {{avatarId?:string, groupId?:string|number|null, oldFileName?:string, newFileName?:string}} eventData
+ * @returns {boolean} true when at least one matching recovery record moved
+ */
+function normalizeHostRenameFileName(value) {
+    // Host chat IDs are filename basenames. Spaces are significant and must be
+    // preserved exactly; only remove SillyTavern's terminal JSONL suffix.
+    return String(value ?? "").replace(/\.jsonl$/i, "");
+}
+
+async function resolveCanonicalHostRenameFileName(value) {
+    const requested = String(value ?? "");
+    if (!requested) return "";
+    try {
+        // Stock CHAT_RENAMED exposes the request-body spelling, even when the
+        // server accepted a sanitized filename instead. Ask the same host
+        // sanitizer used by SillyTavern to resolve the canonical destination
+        // rather than guessing or searching by integrity across chat names.
+        const canonical = await getSanitizedFilename(requested);
+        return normalizeHostRenameFileName(canonical);
+    } catch (err) {
+        console.warn("[RST] Could not verify canonical renamed chat filename; durability recovery remains on the source name.", err);
+        return "";
+    }
+}
+
+export async function migrateRecoveryRecordForRename(eventData = {}) {
+    const storage = getRecoveryStorage();
+    // SillyTavern's CHAT_RENAMED payload carries request-body filenames with
+    // a `.jsonl` suffix, while getContext().chatId / RST recovery ownership
+    // uses the extensionless chat id. The destination spelling can also differ
+    // from the event when the server sanitizes the requested filename, so use
+    // the host sanitizer to obtain the exact canonical basename before moving
+    // recovery ownership. Imports/copies remain ineligible for migration.
+    const oldFileName = normalizeHostRenameFileName(eventData?.oldFileName);
+    const newFileName = await resolveCanonicalHostRenameFileName(eventData?.newFileName);
+    const ownerKey = ownerKeyFromRenameEvent(eventData);
+    if (!storage || !oldFileName || !newFileName || oldFileName === newFileName || !ownerKey) return false;
+
+    const candidates = [];
+    try {
+        const length = Number(storage.length || 0);
+        for (let i = 0; i < length; i++) {
+            const key = storage.key?.(i);
+            if (typeof key === "string" && key.startsWith(RECOVERY_STORAGE_PREFIX)) candidates.push(key);
+        }
+    } catch (err) {
+        console.warn("[RST] Could not enumerate durability recovery records for chat rename.", err);
+        return false;
+    }
+
+    let moved = false;
+    for (const oldKey of candidates) {
+        const record = parseStoredRecord(storage.getItem(oldKey));
+        if (!record || ![2, RECOVERY_VERSION].includes(record.version)) continue;
+        if (recordOwnerKey(record) !== ownerKey) continue;
+        if (recordChatFile(record) !== oldFileName) continue;
+
+        const integrity = recordIntegrity(record);
+        const identityKey = JSON.stringify(["chat", ownerKey, newFileName, integrity]);
+        const newKey = recoveryStorageKey(identityKey);
+        if (!newKey) continue;
+
+        const migrated = {
+            version: RECOVERY_VERSION,
+            identityKey,
+            chatKey: null,
+            chatFile: newFileName,
+            ownerKey,
+            integrity,
+            createdAt: record.createdAt || Date.now(),
+            staleFingerprint: record.staleFingerprint,
+            authoritativeFingerprint: record.authoritativeFingerprint,
+            authoritative: structuredClone(record.authoritative || {}),
+        };
+
+        try {
+            storage.setItem(newKey, JSON.stringify(migrated));
+            if (newKey !== oldKey) storage.removeItem(oldKey);
+            moved = true;
+        } catch (err) {
+            console.error("[RST] Could not migrate durability recovery state across chat rename.", err);
+        }
+    }
+    return moved;
+}
+
+function replaceObjectContents(target, source) {
+    for (const key of Object.keys(target || {})) delete target[key];
+    for (const [key, value] of Object.entries(source || {})) target[key] = structuredClone(value);
+    return target;
+}
 
 function stripEvidenceFields(obj, keys) {
     if (!obj || typeof obj !== "object") return false;
@@ -123,27 +440,395 @@ export function isNameBlacklisted(name, extraNames = []) {
 }
 
 /**
- * Persist chat metadata immediately when ST exposes an immediate save API;
- * otherwise fall back to SillyTavern's debounced chat save.
+ * RST metadata mutations that need a real durability receipt are serialized in
+ * a narrow RST-only FIFO. They still enter persistence through SillyTavern's
+ * stock saveMetadata() -> saveChatConditional() path, so they participate in
+ * the host's own whole-chat save ordering instead of racing it with a second
+ * direct /api/chats/save writer.
  */
-export async function persistChatNow() {
-    try {
-        saveChatDebounced();
-        if (typeof saveChatDebounced.flush === "function") {
-            await Promise.resolve(saveChatDebounced.flush());
-        }
+let ownedRstMutationTail = Promise.resolve();
+const OWNED_SAVE_STACK_MARKER = "rstOwnedSaveInvocation";
 
-        const context = getContext?.();
-        if (typeof context?.saveMetadata === "function") {
-            await Promise.resolve(context.saveMetadata());
-        } else if (typeof context?.saveChat === "function") {
-            await Promise.resolve(context.saveChat());
-        }
-        return true;
-    } catch (err) {
-        console.warn("[RST] Immediate chat metadata save failed; debounced save is still queued.", err);
+function isPlainObject(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isOwnedSaveStack() {
+    try {
+        return String(new Error().stack || "").includes(OWNED_SAVE_STACK_MARKER);
+    } catch (_) {
         return false;
     }
+}
+
+async function rstOwnedSaveInvocation(context) {
+    return await context.saveMetadata();
+}
+
+function getSavePath(input) {
+    try {
+        const raw = typeof input === "string" ? input : input?.url;
+        if (!raw) return "";
+        return new URL(raw, globalThis.location?.href || "http://localhost/").pathname;
+    } catch (_) {
+        const raw = typeof input === "string" ? input : input?.url;
+        return String(raw || "").split("?")[0];
+    }
+}
+
+function restoreMetadataProperty(metadata, descriptor, value) {
+    try {
+        if (descriptor && Object.prototype.hasOwnProperty.call(descriptor, "value")) {
+            Object.defineProperty(metadata, NAMESPACE, { ...descriptor, value });
+            return;
+        }
+        if (descriptor && (descriptor.get || descriptor.set)) {
+            // RST owns a normal data property in stock SillyTavern. If another
+            // extension replaced it with an accessor while this transaction was
+            // active, fail conservatively by restoring that descriptor rather
+            // than trying to compose two virtual stores.
+            Object.defineProperty(metadata, NAMESPACE, descriptor);
+            if (descriptor.set) descriptor.set.call(metadata, value);
+            return;
+        }
+        Object.defineProperty(metadata, NAMESPACE, {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value,
+        });
+    } catch (err) {
+        console.warn("[RST] Failed to restore metadata property after owned save.", err);
+        try { metadata[NAMESPACE] = value; } catch (_) { /* best effort */ }
+    }
+}
+
+async function persistAuthoritativeCorrectionWithReceipt({ context, originMetadata, expectedPath, isSubmissionCurrent }) {
+    if (!context || !originMetadata || typeof context.saveMetadata !== "function" || typeof globalThis.fetch !== "function") {
+        return { ok: false, stable: false, savedSnapshot: null };
+    }
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(originMetadata, NAMESPACE);
+    if (originalDescriptor && originalDescriptor.configurable === false) {
+        return { ok: false, stable: false, savedSnapshot: null };
+    }
+
+    let liveValue = isPlainObject(originMetadata[NAMESPACE]) ? originMetadata[NAMESPACE] : {};
+    let savedSnapshot = null;
+    let ownedSerialized = false;
+    let receiptSeen = false;
+    let receiptOk = false;
+    const originalFetch = globalThis.fetch;
+
+    Object.defineProperty(originMetadata, NAMESPACE, {
+        configurable: true,
+        enumerable: true,
+        get() {
+            if (!isOwnedSaveStack() || !isSubmissionCurrent()) return liveValue;
+            // Capture the freshest authoritative state at the exact moment the
+            // stock host serializes this corrective save.
+            savedSnapshot = structuredClone(liveValue);
+            ownedSerialized = true;
+            return savedSnapshot;
+        },
+        set(value) {
+            liveValue = isPlainObject(value) ? value : {};
+        },
+    });
+
+    const fetchObserver = async function rstCorrectionFetchObserver(input, init) {
+        const path = getSavePath(input);
+        const ownedRequest = ownedSerialized && path === expectedPath && isOwnedSaveStack();
+        const response = await originalFetch.call(this, input, init);
+        if (ownedRequest && !receiptSeen) {
+            receiptSeen = true;
+            receiptOk = !!response?.ok;
+        }
+        return response;
+    };
+    globalThis.fetch = fetchObserver;
+
+    try {
+        if (!isSubmissionCurrent()) return { ok: false, stable: false, savedSnapshot: null };
+        await rstOwnedSaveInvocation(context);
+    } finally {
+        if (globalThis.fetch === fetchObserver) globalThis.fetch = originalFetch;
+        restoreMetadataProperty(originMetadata, originalDescriptor, liveValue);
+    }
+
+    const ok = ownedSerialized && receiptSeen && receiptOk && !!savedSnapshot;
+    const stable = ok && fingerprintRst(liveValue) === fingerprintRst(savedSnapshot);
+    return { ok, stable, savedSnapshot };
+}
+
+/**
+ * Persist one private RST metadata mutation through SillyTavern's stock save
+ * mutex without publishing the tentative draft to ordinary readers/saves.
+ *
+ * The RST property is virtualized only for the async call chain created by this
+ * invocation. Older/queued stock saves keep seeing the authoritative live RST
+ * object. Once the owned save serializes, the draft is fixed for that request.
+ * A successful exact owned response publishes through the supplied merge
+ * callback *before* the host save mutex is released, so later stock saves carry
+ * the confirmed state. Failure publishes nothing; there is no whole-namespace
+ * rollback that could erase somebody else's later change.
+ *
+ * @param {(draft: object, base: object) => any} mutate synchronous draft mutator
+ * @param {{publish?: (ctx:{live:object,draft:object,base:object,result:any})=>void}} [options]
+ * @returns {Promise<boolean>} true only when the exact owned stock request returned 2xx
+ */
+export function persistRstMutation(mutate, options = {}) {
+    // Capture ownership at SUBMISSION time, before this job waits behind any
+    // older RST mutation. A queued approval must never adopt whichever chat
+    // happens to be active when its FIFO turn finally arrives.
+    const submissionContext = getContext?.();
+    const submissionMetadata = submissionContext?.chatMetadata || chat_metadata;
+    const submissionKey = submissionContext
+        ? JSON.stringify([submissionContext.chatId, submissionContext.characterId, submissionContext.groupId])
+        : null;
+    const isSubmissionCurrent = () => {
+        const current = getContext?.();
+        if (!current || !submissionContext || !submissionMetadata) return false;
+        const currentMetadata = current.chatMetadata || chat_metadata;
+        const currentKey = JSON.stringify([current.chatId, current.characterId, current.groupId]);
+        return currentMetadata === submissionMetadata
+            && currentKey === submissionKey;
+    };
+
+    const run = async () => {
+        const context = submissionContext;
+        if (!context || typeof context.saveMetadata !== "function" || typeof globalThis.fetch !== "function") return false;
+        if (!isSubmissionCurrent()) {
+            console.warn("[RST] Owned metadata mutation cancelled because its initiating chat is no longer active.");
+            return false;
+        }
+
+        const originMetadata = submissionMetadata;
+        if (!originMetadata || typeof originMetadata !== "object") return false;
+
+        const originalDescriptor = Object.getOwnPropertyDescriptor(originMetadata, NAMESPACE);
+        if (originalDescriptor && originalDescriptor.configurable === false) {
+            console.warn("[RST] Cannot virtualize non-configurable chat metadata; owned save aborted.");
+            return false;
+        }
+
+        let liveValue = isPlainObject(originMetadata[NAMESPACE]) ? originMetadata[NAMESPACE] : {};
+        let base = null;
+        let draft = null;
+        let mutationResult;
+        let preparationError = null;
+        let ownedSerialized = false;
+        let receiptSeen = false;
+        let receiptOk = false;
+        let published = false;
+        let publicationRejected = false;
+        let publicationError = null;
+        const expectedPath = context.groupId !== null && context.groupId !== undefined && context.groupId !== ""
+            ? "/api/chats/group/save"
+            : "/api/chats/save";
+        const originalFetch = globalThis.fetch;
+
+        const prepareDraft = () => {
+            if (draft || preparationError) return draft;
+            try {
+                base = structuredClone(isPlainObject(liveValue) ? liveValue : {});
+                draft = structuredClone(base);
+                mutationResult = typeof mutate === "function" ? mutate(draft, base) : undefined;
+                if (mutationResult && typeof mutationResult.then === "function") {
+                    throw new Error("RST owned metadata mutators must be synchronous.");
+                }
+                return draft;
+            } catch (err) {
+                preparationError = err instanceof Error ? err : new Error(String(err));
+                draft = null;
+                return null;
+            }
+        };
+
+        Object.defineProperty(originMetadata, NAMESPACE, {
+            configurable: true,
+            enumerable: true,
+            get() {
+                if (!isOwnedSaveStack() || !isSubmissionCurrent()) return liveValue;
+                const ownedDraft = prepareDraft();
+                if (!ownedDraft) return liveValue;
+                ownedSerialized = true;
+                return ownedDraft;
+            },
+            set(value) {
+                // Unrelated RST work remains authoritative while the private
+                // approval/blacklist draft waits for the host save slot.
+                liveValue = isPlainObject(value) ? value : {};
+            },
+        });
+
+        const fetchObserver = async function rstOwnedFetchObserver(input, init) {
+            const path = getSavePath(input);
+            const ownedRequest = ownedSerialized && path === expectedPath && isOwnedSaveStack();
+            const response = await originalFetch.call(this, input, init);
+            if (ownedRequest && !receiptSeen) {
+                receiptSeen = true;
+                receiptOk = !!response?.ok;
+                if (receiptOk && !published && draft && !preparationError) {
+                    try {
+                        if (typeof options.publish === "function") {
+                            const publishResult = options.publish({ live: liveValue, draft, base, result: mutationResult });
+                            if (publishResult === false) {
+                                publicationRejected = true;
+                            } else {
+                                published = true;
+                            }
+                        } else {
+                            // Callers that only need an attributable receipt may omit
+                            // publish entirely; their live state is intentionally left
+                            // untouched.
+                            published = true;
+                        }
+                    } catch (err) {
+                        publicationError = err instanceof Error ? err : new Error(String(err));
+                        console.error("[RST] Owned save succeeded but live publication failed.", err);
+                    }
+                }
+            }
+            return response;
+        };
+        globalThis.fetch = fetchObserver;
+
+        try {
+            if (!isSubmissionCurrent()) {
+                console.warn("[RST] Owned metadata mutation cancelled before persistence because its initiating chat changed.");
+                return false;
+            }
+            await rstOwnedSaveInvocation(context);
+        } finally {
+            if (globalThis.fetch === fetchObserver) globalThis.fetch = originalFetch;
+            restoreMetadataProperty(originMetadata, originalDescriptor, liveValue);
+        }
+
+        if (preparationError) throw preparationError;
+
+        // A 2xx request can still be semantically rejected at publication time
+        // if approval-owned fields changed while the request was in flight. The
+        // stale draft may already be durable at that point, so correction needs
+        // its OWN attributable stock-save receipt. Keep an external chat-scoped
+        // recovery record until an authoritative corrective write is confirmed.
+        if ((publicationRejected || publicationError) && receiptOk && isSubmissionCurrent()) {
+            let durableStale = structuredClone(draft || {});
+            let corrected = false;
+
+            // A later live edit can race even the correction. Retry a small number
+            // of times, always snapshotting the current authoritative RST state at
+            // host serialization time. The recovery record follows the last state
+            // known to be durable, so a failed final attempt can be repaired on reopen.
+            for (let attempt = 0; attempt < 3 && isSubmissionCurrent(); attempt++) {
+                const authoritativeNow = structuredClone(isPlainObject(liveValue) ? liveValue : {});
+                writeRecoveryRecord(context, originMetadata, durableStale, authoritativeNow);
+
+                const correction = await persistAuthoritativeCorrectionWithReceipt({
+                    context,
+                    originMetadata,
+                    expectedPath,
+                    isSubmissionCurrent,
+                });
+
+                if (!correction.ok) {
+                    // The failed request did not replace the last known durable
+                    // state. Refresh the journal's authoritative side in case the
+                    // live RST object changed again while the correction waited.
+                    writeRecoveryRecord(
+                        context,
+                        originMetadata,
+                        durableStale,
+                        structuredClone(isPlainObject(liveValue) ? liveValue : {}),
+                    );
+                    console.warn("[RST] Authoritative conflict correction was not confirmed on disk; recovery state retained for this chat.");
+                    break;
+                }
+
+                durableStale = structuredClone(correction.savedSnapshot || authoritativeNow);
+                if (correction.stable) {
+                    corrected = true;
+                    clearRecoveryRecord(context, originMetadata);
+                    break;
+                }
+            }
+
+            if (!corrected) {
+                console.warn("[RST] Relationship approval remains rejected in live state, but disk recovery is still pending.");
+            }
+        }
+        if (publicationError) throw publicationError;
+        if (!ownedSerialized || !receiptSeen || !receiptOk || !published) {
+            if (ownedSerialized && receiptSeen && !receiptOk) {
+                console.warn(`[RST] Owned native chat persistence failed for ${expectedPath}.`);
+            } else if (!receiptSeen) {
+                console.warn("[RST] Could not attribute an exact stock save receipt; mutation left unpublished.");
+            }
+            return false;
+        }
+        return true;
+    };
+
+    const job = ownedRstMutationTail.then(run, run);
+    ownedRstMutationTail = job.catch(() => {});
+    return job;
+}
+
+/**
+ * Recover an authoritative RST state after a conflict correction could not be
+ * confirmed. The record lives outside the chat file specifically so reopening a
+ * chat whose last durable write is the rejected approval cannot silently make
+ * that stale approval authoritative again.
+ *
+ * Recovery is only auto-applied when the loaded RST fingerprint exactly matches
+ * the stale version recorded at failure. If the chat changed independently, RST
+ * refuses to overwrite it and leaves the recovery record for manual inspection.
+ */
+export async function recoverPendingRstPersistence() {
+    const context = getContext?.();
+    const metadata = context?.chatMetadata || chat_metadata;
+    if (!context || !metadata) return false;
+
+    const record = readRecoveryRecord(context, metadata);
+    if (!record) return false;
+
+    const current = isPlainObject(metadata[NAMESPACE]) ? metadata[NAMESPACE] : {};
+    const currentFingerprint = fingerprintRst(current);
+
+    if (currentFingerprint === record.authoritativeFingerprint) {
+        clearRecoveryRecord(context, metadata);
+        return true;
+    }
+
+    if (currentFingerprint !== record.staleFingerprint) {
+        console.warn("[RST] Pending durability recovery was not auto-applied because the saved RST state changed independently.");
+        return false;
+    }
+
+    const restored = replaceObjectContents(current, record.authoritative || {});
+    metadata[NAMESPACE] = restored;
+    console.warn("[RST] Restored authoritative relationship state from a pending durability recovery record.");
+    globalThis.toastr?.warning?.(
+        "Recovered an unconfirmed relationship update after a failed save. RST is retrying the chat metadata save.",
+        "RST Recovery",
+    );
+
+    const persisted = await persistRstMutation(() => {});
+    if (persisted) {
+        clearRecoveryRecord(context, metadata);
+        return true;
+    }
+
+    console.warn("[RST] Recovered relationship state is live, but the corrective disk save is still unconfirmed. Recovery record retained.");
+    return false;
+}
+
+/**
+ * Persist the current RST namespace through the owned stock-save path. Kept as
+ * a compatibility helper for callers that only need an immediate receipt.
+ */
+export async function persistChatNow() {
+    return await persistRstMutation(() => {});
 }
 
 function notifyProfileChange() {
@@ -559,10 +1244,18 @@ export function saveNameBlacklist(names, immediate = false) {
         deduped.push(name);
     }
 
-    chat_metadata[NAMESPACE].nameBlacklist = deduped;
     if (immediate) {
-        return persistChatNow();
+        return persistRstMutation((draft) => {
+            draft.nameBlacklist = structuredClone(deduped);
+            return structuredClone(deduped);
+        }, {
+            publish: ({ live, result }) => {
+                live.nameBlacklist = structuredClone(Array.isArray(result) ? result : deduped);
+            },
+        });
     }
+
+    chat_metadata[NAMESPACE].nameBlacklist = deduped;
     saveChatDebounced();
     return true;
 }
@@ -575,7 +1268,8 @@ export function saveNameBlacklist(names, immediate = false) {
  */
 export function addNamesToBlacklist(names, immediate = false) {
     ensureChatNamespace();
-    const current = getNameBlacklist();
+    const current = [...getNameBlacklist()];
+    const next = [...current];
     const currentKeys = nameKeysSet(current);
     let changed = false;
 
@@ -583,13 +1277,13 @@ export function addNamesToBlacklist(names, immediate = false) {
         const keys = getNameMatchKeys(name);
         if (keys.length === 0) continue;
         if (keys.some((key) => currentKeys.has(key))) continue;
-        current.push(name);
+        next.push(name);
         for (const key of keys) currentKeys.add(key);
         changed = true;
     }
 
     if (changed) {
-        return saveNameBlacklist(current, immediate);
+        return saveNameBlacklist(next, immediate);
     }
     return true;
 }

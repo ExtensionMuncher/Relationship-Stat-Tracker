@@ -1,3 +1,4 @@
+import { buildIdentityRegistry } from "../lib/nameIdentity.js";
 import { captureChatScope } from "../lib/chatScope.js";
 /**
  * home.js — Home tab: toggle, pending updates, present characters
@@ -6,7 +7,7 @@ import { captureChatScope } from "../lib/chatScope.js";
 
 import { commitCharacterUpdate, isMeaningfulCharacterUpdate } from "../data/approval.js";
 import { updateInjection } from "../inject/promptInjector.js";
-import { getPendingUpdates, savePendingUpdates, getPresentCharacters, savePresentCharacters, getSettings, getMessageCounter, getSidecarPauseCadence, getSidecarRetryDue, deleteCharacterData, addNamesToBlacklist, isNameBlacklisted } from "../data/storage.js";
+import { getPendingUpdates, savePendingUpdates, getPresentCharacters, savePresentCharacters, getSettings, getMessageCounter, getSidecarPauseCadence, getSidecarRetryDue, deleteCharacterData, addNamesToBlacklist, isNameBlacklisted, getChatData, persistRstMutation } from "../data/storage.js";
 import { getCharacterProfile, getInitials, getAllCharacters, updateCharacterProfile, STAT_CATEGORIES, STAT_NAMES, createCharacter, findCharacterByName, findCharacterByFuzzyName } from "../data/characters.js";
 import { getOpenScene, getSceneById, deleteScene, updateSceneSummary, updateSceneTitle, updateSceneCharacters } from "../data/scenes.js";
 import { generateStatUpdate } from "../llm/statUpdate.js";
@@ -18,6 +19,7 @@ import { Popup, POPUP_RESULT, POPUP_TYPE } from "../../../../../scripts/popup.js
 import { dlog } from "../lib/debug.js";
 import { narrativeMessages } from "../lib/chatMessages.js";
 import { getRelationshipConditionDefinition, MAX_ACTIVE_RELATIONSHIP_CONDITIONS } from "../data/conditions.js";
+import { getScanFrequency } from "../settings.js";
 
 function escapeHtml(value) {
     return String(value ?? "")
@@ -47,7 +49,7 @@ export function refreshSidecarCadenceDisplay(liveCountOverride = null) {
     const settings = getSettings();
     const enabled = settings.enabled !== false;
     const paused = settings.sidecarPaused === true;
-    const frequency = Math.max(1, Number(settings.scanFrequency) || 5);
+    const frequency = getScanFrequency();
     const parsedLiveCount = Number(liveCountOverride);
     const liveCount = liveCountOverride !== null && liveCountOverride !== undefined && Number.isFinite(parsedLiveCount) && parsedLiveCount >= 0
         ? Math.floor(parsedLiveCount)
@@ -808,7 +810,8 @@ function normalizePendingDetectedProfiles(pending) {
         const key = normalizeDetectedProfileName(name);
         if (!key || seen.has(key)) { changed = true; continue; }
         if (isNameBlacklisted(name)) { changed = true; continue; }
-        if (findCharacterByName(name) || findCharacterByFuzzyName(name)) { changed = true; continue; }
+        if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status !== "unknown" ||
+            findCharacterByName(name) || findCharacterByFuzzyName(name)) { changed = true; continue; }
         seen.add(key);
         kept.push({ name, mode: String(item?.mode || "unknown"), source: "stat_scan" });
     }
@@ -840,6 +843,10 @@ function approveDetectedCharacterProfile(proposal, pending) {
     const name = String(proposal?.name || "").trim();
     if (!name) return false;
 
+    if (buildIdentityRegistry(getAllCharacters()).lookupKnown(name).status === "ambiguous") {
+        toastr?.warning?.(`RST cannot link ${name} to a unique profile.`, "RST Identity");
+        return false;
+    }
     const existingIds = new Set(getAllCharacters().map((character) => character.id));
     let profile = findCharacterByName(name) || findCharacterByFuzzyName(name);
     if (!profile) profile = createCharacter(name, { source: "auto_generated", automatic: true });
@@ -964,39 +971,167 @@ function dismissSceneSummaryProposal(pending) {
  * Approve a single character's pending update.
  * @param {object} charUpdate
  */
-function approveCharacterUpdate(charUpdate, sceneId) {
+function sameApprovalUpdate(candidate, requested) {
+    if (!candidate || !requested || candidate.characterId !== requested.characterId) return false;
+    if (candidate === requested) return true;
+    const candidateBefore = candidate.stateBefore || candidate.statsBefore || null;
+    const requestedBefore = requested.stateBefore || requested.statsBefore || null;
+    return JSON.stringify(candidateBefore) === JSON.stringify(requestedBefore)
+        && JSON.stringify(candidate.statsAfter || null) === JSON.stringify(requested.statsAfter || null)
+        && String(candidate.dynamicTitleAfter || "") === String(requested.dynamicTitleAfter || "");
+}
+
+function removeApprovedProposalFromData(data, requested, sceneId) {
+    const pending = data?.pendingUpdates;
+    if (!pending || pending.sceneId !== sceneId) return;
+
+    pending.autoCreatedIds = (pending.autoCreatedIds || []).filter((id) => id !== requested.characterId);
+    if (pending.stagedProfiles && typeof pending.stagedProfiles === "object") {
+        delete pending.stagedProfiles[requested.characterId];
+    }
+    pending.characterUpdates = (pending.characterUpdates || []).filter((candidate) => !sameApprovalUpdate(candidate, requested));
+
+    const hasCharacters = pending.characterUpdates.length > 0;
+    const hasDetectedProfiles = Array.isArray(pending.newCharactersDetected) && pending.newCharactersDetected.length > 0;
+    if (!hasCharacters && !hasDetectedProfiles && pending.summaryResolved) data.pendingUpdates = null;
+}
+
+const APPROVAL_OWNED_PROFILE_FIELDS = Object.freeze([
+    "stats",
+    "dynamicTitle",
+    "narrativeSummary",
+    "hardLocks",
+    "softLocks",
+    "relationshipMilestones",
+    "relationshipConditions",
+    "updateLog",
+]);
+
+function approvalValuesEqual(a, b) {
+    return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+/**
+ * Publish only the relationship fields this approval actually changed.
+ *
+ * The private save draft may be older than unrelated profile edits made while
+ * its HTTP response is held. Replacing the whole profile would therefore erase
+ * newer description/notes/aliases/etc. Instead, compare base -> draft to learn
+ * which relationship fields this approval owns, verify those same fields did
+ * not change in live state, and merge only that owned delta.
+ *
+ * Returning false means a same-field conflict was detected. The persistence
+ * layer then leaves live state untouched and re-saves the current authoritative
+ * state through SillyTavern's stock save path.
+ */
+function publishApprovedDraft({ live, draft, base, result }) {
+    const charId = result.characterId;
+    const sceneId = result.sceneId;
+
+    if (!live.characters || typeof live.characters !== "object" || Array.isArray(live.characters)) live.characters = {};
+
+    const baseProfile = base?.characters?.[charId] || null;
+    const draftProfile = draft?.characters?.[charId] || null;
+    const liveProfile = live.characters?.[charId] || null;
+    if (!draftProfile) return false;
+
+    if (!baseProfile) {
+        // New staged profiles are approval-owned as a whole, but never replace a
+        // profile that appeared independently while the approval was in flight.
+        if (liveProfile) {
+            console.warn(`[RST] Approval conflict for ${charId}: profile was created while approval was pending.`);
+            return false;
+        }
+        live.characters[charId] = structuredClone(draftProfile);
+    } else {
+        if (!liveProfile) {
+            console.warn(`[RST] Approval conflict for ${charId}: profile was removed while approval was pending.`);
+            return false;
+        }
+
+        const changedFields = APPROVAL_OWNED_PROFILE_FIELDS.filter((field) =>
+            !approvalValuesEqual(baseProfile?.[field], draftProfile?.[field]));
+
+        // Same-field edits are genuine conflicts. Do not silently choose the
+        // older approval or the newer manual edit. Keep the current live value
+        // and leave the proposal pending for regeneration/review.
+        for (const field of changedFields) {
+            if (!approvalValuesEqual(liveProfile?.[field], baseProfile?.[field])) {
+                console.warn(`[RST] Approval conflict for ${charId}.${field}: field changed while approval was pending.`);
+                return false;
+            }
+        }
+
+        for (const field of changedFields) {
+            liveProfile[field] = structuredClone(draftProfile[field]);
+        }
+    }
+
+    // Approval only owns this character's membership in the scene. Merge that
+    // fact into whatever newer scene roster is live rather than replacing the
+    // entire scene/presence namespace captured by the save request.
+    const liveScene = Array.isArray(live.scenes) ? live.scenes.find((scene) => scene?.id === sceneId) : null;
+    if (liveScene) {
+        liveScene.charactersPresent = [...new Set([...(liveScene.charactersPresent || []), charId])];
+    }
+
+    // Remove only the exact proposal this transaction approved. If some other
+    // writer/background task added newer pending work while the native request
+    // was in flight, preserve it.
+    removeApprovedProposalFromData(live, result.requested, sceneId);
+    return true;
+}
+
+/**
+ * Approve a single character's pending update.
+ * @param {object} charUpdate
+ */
+async function approveCharacterUpdate(charUpdate, sceneId) {
     dlog("[RST] Approving update for:", charUpdate.characterName, { sceneId, statsBefore: charUpdate.statsBefore, statsAfter: charUpdate.statsAfter, commentary: charUpdate.commentary });
     try {
         if (!isMeaningfulCharacterUpdate(charUpdate, getCharacterProfile(charUpdate?.characterId))) {
             throw new Error("No relationship changes to approve.");
         }
 
-        commitCharacterUpdate(charUpdate, sceneId);
+        const requested = structuredClone(charUpdate);
+        const persisted = await persistRstMutation((draftData) => {
+            const committedProfile = commitCharacterUpdate(requested, sceneId, draftData);
 
-        // Remove from pending
-        const pending = getPendingUpdates();
-        if (pending && pending.characterUpdates) {
-            pending.autoCreatedIds = (pending.autoCreatedIds || []).filter(id => id !== charUpdate.characterId);
-            pending.characterUpdates = pending.characterUpdates.filter(
-                (u) => u.characterId !== charUpdate.characterId
-            );
-            settlePendingAfterDecision(pending);
+            // A writer-discovered NPC becomes a real scene participant only in
+            // the same private draft that materializes its approved profile.
+            const approvedScene = Array.isArray(draftData.scenes)
+                ? draftData.scenes.find((scene) => scene?.id === sceneId)
+                : null;
+            if (approvedScene && committedProfile) {
+                approvedScene.charactersPresent = [...new Set([...(approvedScene.charactersPresent || []), requested.characterId])];
+            }
+
+            removeApprovedProposalFromData(draftData, requested, sceneId);
+            return {
+                characterId: requested.characterId,
+                sceneId,
+                requested,
+            };
+        }, { publish: publishApprovedDraft });
+
+        if (!persisted) {
+            throw new Error("The stat update was not confirmed on disk. The pending review is unchanged; try again.");
         }
-        dlog("[RST] Removed from pending:", charUpdate.characterName);
 
+        if (typeof $ === "function" && typeof document !== "undefined") $(document).trigger("rst:profiles-changed");
+        dlog("[RST] Durable approval confirmed:", charUpdate.characterName);
         toastr?.success?.(`${charUpdate.characterName} stat changes approved and saved.`);
 
-        // Refresh UI
         const $pane = $("#rst-p-home");
         refreshPending($pane);
-
-        // Update injection
-
         updateInjection();
         return true;
     } catch (err) {
         console.error("[RST] Failed to approve changes:", err);
         toastr?.error?.(err.message || "Failed to save stat changes.");
+        const $pane = $("#rst-p-home");
+        refreshPending($pane);
+        updateInjection();
         return false;
     }
 }
@@ -1005,13 +1140,13 @@ function approveCharacterUpdate(charUpdate, sceneId) {
  * Approve all pending updates at once.
  * @param {object} pending
  */
-function approveAllPending(pending) {
+async function approveAllPending(pending) {
     if (!pending || getPendingUpdates() !== pending) return;
     if (!pending.summaryResolved) approveSceneSummary(pending, pending.sceneSummary || "");
     normalizePendingCharacterUpdates(pending);
     normalizePendingDetectedProfiles(pending);
     for (const charUpdate of [...(pending.characterUpdates || [])].filter((update) => isMeaningfulCharacterUpdate(update, getCharacterProfile(update.characterId)))) {
-        if (!approveCharacterUpdate(charUpdate, pending.sceneId)) return;
+        if (!(await approveCharacterUpdate(charUpdate, pending.sceneId))) return;
     }
     for (const proposal of [...(pending.newCharactersDetected || [])]) {
         if (!approveDetectedCharacterProfile(proposal, pending)) return;

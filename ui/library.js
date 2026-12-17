@@ -1,4 +1,5 @@
 import { captureChatScope } from "../lib/chatScope.js";
+import { buildIdentityRegistry } from "../lib/nameIdentity.js";
 /**
  * library.js — Character Library tab: list, display, wand, logs
  * Renders the character library with full stat display, update logs, and profile generation
@@ -652,7 +653,13 @@ function renderCharacterCard($pane, profile) {
         const aliases = raw.split(",").map((s) => s.trim()).filter(Boolean);
         updateCharacterProfile(profile.id, { nameAliases: aliases });
         profile.nameAliases = aliases;
-        toastr?.success?.(`Aliases saved for ${profile.name}.`);
+        const registry = buildIdentityRegistry(getAllCharacters());
+        const collisions = aliases.filter(alias => registry.lookup(alias).status === "ambiguous");
+        if (collisions.length) {
+            toastr?.warning?.(`Aliases saved. ${collisions.length} shared identity form(s) cannot independently authorize Sidecar transitions.`, "RST Identity");
+        } else {
+            toastr?.success?.(`Aliases saved for ${profile.name}.`);
+        }
     });
     $card.append($aliasesRow);
 
@@ -2474,7 +2481,7 @@ async function showNewCharacterDialog($pane) {
 
 /**
  * Ask the user what to do with a newly detected name.
- * @returns {Promise<true|false|null>} true=create, false=explicit Ignore,
+ * @returns {Promise<true|false|null|string>} true=create (profile ID when requested), false=explicit Ignore,
  *   null=dismissed/cancelled/stale (do not blacklist).
  */
 export async function showNewCharacterDetected(name, stillValid = null, options = null) {
@@ -2518,7 +2525,13 @@ export async function showNewCharacterDetected(name, stillValid = null, options 
         return null;
     }
 
-    const existingIds = new Set(getAllCharacters().map((profile) => profile.id));
+    const profiles = getAllCharacters();
+    const ownership = buildIdentityRegistry(profiles).lookupKnown(name);
+    if (ownership.status === "ambiguous" || (options?.returnProfileId === true && ownership.status !== "unknown")) {
+        toastr?.warning?.(`RST could not confirm a unique new identity for ${name}.`, "RST Identity");
+        return null;
+    }
+    const existingIds = new Set(profiles.map((profile) => profile.id));
     const profile = createCharacter(name, { source: "auto_generated", automatic: true });
     if (!profile) {
         toastr?.warning?.(`RST could not create ${name} because the detected identity matches multiple established profiles.`, "RST Identity");
@@ -2529,7 +2542,7 @@ export async function showNewCharacterDetected(name, stillValid = null, options 
         const $pane = $("#rst-p-lib");
         reRenderCharacterList($pane);
     }
-    return true;
+    return options?.returnProfileId === true ? profile.id : true;
 }
 
 // ─── Delete Character ─────────────────────────────────────

@@ -13,7 +13,7 @@ import {
     getFolders,
     saveFolders,
 } from "./storage.js";
-import { getNameMatchKeys, getNameWordSignature, getNameTokens } from "../lib/nameIdentity.js";
+import { getNameMatchKeys, getNameWordSignature, getNameTokens, buildIdentityRegistry } from "../lib/nameIdentity.js";
 
 // Re-export storage functions needed by the UI layer
 export { getFolders, saveFolders };
@@ -22,7 +22,7 @@ export { getFolders, saveFolders };
 
 export const STAT_CATEGORIES = ["platonic", "romantic", "sexual"];
 export const STAT_NAMES = ["trust", "openness", "support", "affection"];
-export const MAX_UPDATE_LOG = 5;
+export const MAX_UPDATE_LOG = 6;
 
 // ─── Factory ──────────────────────────────────────────────
 
@@ -230,40 +230,69 @@ export function getSoftLockAvailability(profile, currentSceneCount) {
  * @param {object} [options] - Optional overrides
  * @returns {object} The new profile
  */
-export function createCharacter(name, options = {}) {
+function buildCharacterProfile(name, options = {}) {
     const id = generateCharacterId(name);
-    const automatic = options.source === "auto_generated" || options.automatic === true;
+    return {
+        id,
+        name,
+        nameAliases: options.nameAliases || [],
+        description: options.description || "",
+        notes: options.notes || "",
+        source: options.source || "manual",
+        folderId: options.folderId || null,
+        avatar: options.avatar || null,
+        stats: options.stats || createBlankStats(),
+        hardLocks: options.hardLocks || createBlankLocks(),
+        softLocks: options.softLocks || createBlankSoftLocks(),
+        suppressDescriptionInjection: options.suppressDescriptionInjection || false,
+        suppressNotesInjection: options.suppressNotesInjection || false,
+        statCategoryVisibility: options.statCategoryVisibility || createBlankStatCategoryVisibility(),
+        dynamicTitle: options.dynamicTitle || "",
+        narrativeSummary: options.narrativeSummary || "",
+        relationshipMilestones: Array.isArray(options.relationshipMilestones) ? options.relationshipMilestones : [],
+        relationshipConditions: Array.isArray(options.relationshipConditions) ? options.relationshipConditions : [],
+        updateLog: Array.isArray(options.updateLog) ? options.updateLog : [],
+    };
+}
 
-    // Exact deterministic-ID guard: never overwrite an existing profile.
+/**
+ * Build an automatic-discovery profile without writing it into chat metadata.
+ * The same identity guards as createCharacter() are applied, so staged discovery
+ * cannot manufacture a duplicate while it waits for user approval.
+ * @param {string} name
+ * @param {object} [options]
+ * @returns {object|null}
+ */
+export function createCharacterDraft(name, options = {}) {
+    const id = generateCharacterId(name);
     const existing = getStoredCharacter(id);
-    if (existing) {
-        identityDebug(`"${name}" -> existing ${existing.id} via deterministic id`);
-        return existing;
-    }
+    if (existing) return existing;
 
-    // Automatic discovery has a stronger invariant than manual Library creation:
-    // aliases, reversed full names and unique short-name tokens must reuse the
-    // existing canonical profile. If multiple meaningful profiles match, fail
-    // closed instead of creating a third identity. This logic intentionally lives
-    // inside the long-standing createCharacter() API so older cached callers can
-    // still receive the fix without importing a new named export.
+    const automatic = options.source === "auto_generated" || options.automatic === true;
     if (automatic) {
         const identity = resolveAutomaticCreationIdentity(name);
-        if (identity.status === "match") {
-            identityDebug(`"${name}" -> existing ${identity.character.id} via ${identity.method}; automatic creation blocked`);
-            return identity.character;
-        }
+        if (identity.status === "match") return identity.character;
         if (identity.status === "ambiguous") {
             const ids = identity.candidates.map((candidate) => `${candidate.name} (${candidate.id})`).join(", ");
             console.error(`[RST/Identity] Ambiguous automatic identity "${name}" matched multiple established profiles: ${ids}. Creation blocked.`);
             return null;
         }
-        identityDebug(`"${name}" -> no canonical match; automatic creation permitted`);
-    } else {
-        // Manual creation remains permissive. Warn about collisions, but allow the
-        // user to intentionally create distinct same-name characters.
+    }
+    return buildCharacterProfile(name, options);
+}
+
+/**
+ * Create a new character profile.
+ * Checks for name collisions (same words in different order) and warns.
+ * @param {string} name - Character display name
+ * @param {object} [options] - Optional overrides
+ * @returns {object|null} The new or existing profile
+ */
+export function createCharacter(name, options = {}) {
+    const automatic = options.source === "auto_generated" || options.automatic === true;
+    if (!automatic) {
         const similar = findCharacterBySimilarName(name);
-        if (similar) {
+        if (similar && generateCharacterId(name) !== similar.id) {
             console.warn(`[RST] Name collision detected: "${name}" is similar to existing character "${similar.name}" (id=${similar.id})`);
             toastr?.warning?.(
                 `A character with a similar name already exists: "${similar.name}". Consider using that profile instead of creating a duplicate.`,
@@ -273,35 +302,13 @@ export function createCharacter(name, options = {}) {
         }
     }
 
-    const profile = {
-        id,
-        name,
-        nameAliases: options.nameAliases || [],
-        description: options.description || "",
-        notes: options.notes || "",
-        source: options.source || "manual", // "manual" | "character_card" | "auto_generated"
-        folderId: options.folderId || null,
-        avatar: options.avatar || null,
-
-        stats: options.stats || createBlankStats(),
-        hardLocks: options.hardLocks || createBlankLocks(),
-        softLocks: options.softLocks || createBlankSoftLocks(),
-        suppressDescriptionInjection: options.suppressDescriptionInjection || false,
-        suppressNotesInjection: options.suppressNotesInjection || false,
-        statCategoryVisibility: options.statCategoryVisibility || createBlankStatCategoryVisibility(),
-
-        dynamicTitle: options.dynamicTitle || "",
-        narrativeSummary: options.narrativeSummary || "",
-        relationshipMilestones: Array.isArray(options.relationshipMilestones) ? options.relationshipMilestones : [],
-        relationshipConditions: Array.isArray(options.relationshipConditions) ? options.relationshipConditions : [],
-
-        updateLog: [],
-    };
-
-    saveCharacter(id, profile);
+    const profile = createCharacterDraft(name, options);
+    if (!profile) return null;
+    const existing = getStoredCharacter(profile.id);
+    if (existing) return existing;
+    saveCharacter(profile.id, profile);
     return profile;
 }
-
 
 function identityDebug(message) {
     try {
@@ -556,7 +563,7 @@ export function findCharacterByName(name) {
 }
 
 /**
- * Find a character by fuzzy name matching only (skips exact match).
+ * Find a character by fuzzy name matching, honoring exact identity ownership first.
  * Useful when comparing detected names against known names.
  * Uses word-set + substring matching + alias expansion.
  * @param {string} name
@@ -568,6 +575,13 @@ export function findCharacterByFuzzyName(name) {
 }
 
 function resolveUniqueCharacterIdentity(all, query, allowExact) {
+    // No exact-alias preference or fuzzy fallback may bypass the ownership
+    // registry. A canonical token and another profile's alias are peers.
+    const registry = buildIdentityRegistry(all);
+    const ownership = registry.lookup(query);
+    if (ownership.status === "ambiguous") return null;
+    if (ownership.status === "unique") return all.find(p => p.id === ownership.ids[0]) || null;
+    if (registry.lookupKnown(query).status === "ambiguous") return null;
     const queryKeys = new Set(getNameMatchKeys(query));
     if (queryKeys.size === 0) return null;
     const querySignature = getNameWordSignature(query);

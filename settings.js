@@ -26,6 +26,7 @@ export async function initSettings() {
 
     // Merge defaults into current (preserves user values, adds new fields)
     const merged = deepMerge(defaults, current);
+    merged.scanFrequency = normalizeScanFrequency(merged.scanFrequency, defaults.scanFrequency);
     saveAllSettings(merged);
 
     dlog("[RST] Settings initialized");
@@ -60,6 +61,36 @@ export function setSetting(key, value) {
 }
 
 /**
+ * Normalize the user-configurable Sidecar cadence to a positive whole number.
+ * There is deliberately no upper preset or cap: the Settings field accepts any
+ * positive integer, while malformed legacy/imported values fall back safely.
+ * @param {*} value
+ * @param {*} [fallback=5]
+ * @returns {number}
+ */
+export function normalizeScanFrequency(value, fallback = 5) {
+    const parsedFallback = Number(fallback);
+    const safeFallback = Number.isFinite(parsedFallback) && parsedFallback >= 1
+        ? Math.floor(parsedFallback)
+        : 5;
+    if (value === null || value === undefined || String(value).trim() === "") return safeFallback;
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return safeFallback;
+    return Math.max(1, Math.floor(parsed));
+}
+
+/**
+ * Persist a normalized Sidecar cadence and return the stored value.
+ * @param {*} value
+ * @returns {number}
+ */
+export function setScanFrequency(value) {
+    const normalized = normalizeScanFrequency(value, getScanFrequency());
+    saveSetting("scanFrequency", normalized);
+    return normalized;
+}
+
+/**
  * Check if the extension is enabled.
  * @returns {boolean}
  */
@@ -90,7 +121,7 @@ export function getStatChangeRange() {
  * @returns {number}
  */
 export function getScanFrequency() {
-    return getSetting("scanFrequency", 5);
+    return normalizeScanFrequency(getSetting("scanFrequency", 5), 5);
 }
 
 /**
@@ -125,7 +156,7 @@ export function getInjectionSettings() {
  * @returns {string}
  */
 export async function exportAllData() {
-    return JSON.stringify({ settings: getSettings(), characters: getCharacters(), chatData: getChatData(), version: "0.1.37", exportedAt: new Date().toISOString() }, null, 2);
+    return JSON.stringify({ settings: getSettings(), characters: getCharacters(), chatData: getChatData(), version: "0.1.74", exportedAt: new Date().toISOString() }, null, 2);
 }
 
 export async function importAllData(jsonString) {
@@ -146,6 +177,7 @@ export async function importAllData(jsonString) {
             }
         }
         const settings = deepMerge(getDefaultSettings(), data.settings);
+        settings.scanFrequency = normalizeScanFrequency(settings.scanFrequency, 5);
         saveAllSettings(settings);
         if (data.chatData) {
             const current = getChatData();
